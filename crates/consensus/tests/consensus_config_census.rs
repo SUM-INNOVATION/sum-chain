@@ -252,6 +252,7 @@ const CENSUS_CRATES: &[&str] = &[
     "beacon-runtime",
     "consensus",
     "crypto",
+    "finality-foundations",
     "genesis",
     "nft",
     "primitives",
@@ -375,10 +376,21 @@ fn every_compiled_constant_is_classified() {
         .writes
         .number
         >= 2;
+    // PENDING / finality-e-cover: a finality-foundations constant that decides
+    // whether a vote, certificate or polka proof verifies. D1 (E-cover, owner
+    // 2026-11-29) makes each one a COMMITTED configuration field whose id #352
+    // allocates; until then none is a field. The change that allocates the
+    // first must commit them all: see
+    // `finality_e_cover_rows_are_pending_together`.
+    let finality_committed = finality_fields_registered();
     for row in census_rows() {
         assert!(
             matches!(row[2].as_str(), "COMMITTED" | "EXCLUDE")
-                || (row[2] == "PENDING" && row[3] == "schema-2" && !writes_schema_2),
+                || (row[2] == "PENDING" && row[3] == "schema-2" && !writes_schema_2)
+                || (row[2] == "PENDING"
+                    && row[3] == "finality-e-cover"
+                    && row[0].starts_with("crates/finality-foundations/")
+                    && finality_committed.is_empty()),
             "verdict {row:?}"
         );
         assert!(
@@ -410,6 +422,81 @@ fn every_compiled_constant_is_classified() {
          crates/consensus/tests/data/consensus_constants_census.tsv (COMMITTED with its \
          field id, or EXCLUDE with a reason):\n{}",
         problems.join("\n")
+    );
+}
+
+/// Every field of the newest registry this binary knows whose name is a
+/// finality-foundations constant (`sumchain_<crate>::module::NAME`). The path
+/// is derived from the crate directory: `tests/dormant.rs` in that crate
+/// refuses any other source that spells the crate's path.
+fn finality_fields_registered() -> Vec<&'static str> {
+    let prefix = format!("sumchain_{}::", "finality-foundations".replace('-', "_"));
+    sumchain_consensus::consensus_config::PRODUCTION
+        .knows
+        .specs()
+        .into_iter()
+        .map(|s| s.name)
+        .filter(|n| n.starts_with(&prefix))
+        .collect()
+}
+
+/// D1 E-cover (owner, 2026-11-29): the finality constants that decide
+/// validity are COMMITTED fields whose ids #352 allocates. Until then each is
+/// a `PENDING finality-e-cover` row that says so, and the set is the one the
+/// decision covers: the signing and validator-set domains, the vote,
+/// certificate and polka-proof magics and schemas, the nil block id and the
+/// round bound. No field may name one yet; the allocation commits them in one
+/// change, so a registered finality field with any row still PENDING fails.
+#[test]
+fn finality_e_cover_rows_are_pending_together() {
+    let rows: Vec<[String; 5]> = census_rows()
+        .into_iter()
+        .filter(|r| r[3] == "finality-e-cover")
+        .collect();
+    let mut names: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let module = r[0]
+                .strip_prefix("crates/finality-foundations/src/")
+                .and_then(|m| m.strip_suffix(".rs"))
+                .unwrap_or_else(|| panic!("{r:?} is not a finality-foundations row"));
+            format!("{module}::{}", r[1])
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "certificate::CERT_MAGIC",
+            "certificate::CERT_SCHEMA",
+            "encoding::MAX_ROUND",
+            "proofs::POLKA_MAGIC",
+            "proofs::POLKA_SCHEMA",
+            "vote::D_VALSET",
+            "vote::D_VOTE",
+            "vote::NIL_BLOCK_ID",
+            "vote::VOTE_MAGIC",
+            "vote::VOTE_SCHEMA",
+        ]
+    );
+    let registered = finality_fields_registered();
+    for r in &rows {
+        assert!(
+            r[4].starts_with(
+                "COMMITTED under D1 E-cover (owner, 2026-11-29); field id allocated with #352: "
+            ),
+            "{r:?}"
+        );
+        if registered.is_empty() {
+            assert_eq!(
+                r[2], "PENDING",
+                "{r:?}: no finality field is registered yet"
+            );
+        }
+    }
+    assert!(
+        registered.is_empty() || rows.iter().all(|r| r[2] == "COMMITTED"),
+        "finality fields {registered:?} are registered while e-cover rows are still PENDING"
     );
 }
 

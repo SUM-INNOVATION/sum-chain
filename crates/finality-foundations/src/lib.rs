@@ -19,14 +19,21 @@
 //! verify every reconstructed PRECOMMIT under E1), and the evidence records
 //! ([`evidence`]: encode, decode, verify). No production path calls these codecs.
 //! No consensus, storage or RPC code calls this crate. The node names it in
-//! one module only, `crates/node/src/finality_signer.rs` (#350, B6), whose
-//! operator commands `sumchain signer init` and `sumchain signer status`
-//! create and inspect the signer state; no node path opens a signer or
-//! produces a vote. `tests/dormant.rs`, narrowed with the owner's
-//! authorization (2026-11-09), permits exactly that wiring: it fails on any
-//! other consumer, on any use of the vote, certificate, proof, bootstrap or
-//! containment modules by the wiring, on any other caller in the node, and on
-//! the wiring opening or driving a signer.
+//! two modules only:
+//!
+//! * `crates/node/src/finality_signer.rs` (#350, B6), whose operator commands
+//!   `sumchain signer init` and `sumchain signer status` create and inspect
+//!   the signer state; no node path opens a signer or produces a vote;
+//! * `crates/node/src/finality_verifier.rs` (#350 item 1, the verifier half;
+//!   D1, adopted 2026-11-29), the certificate verifier over [`context`]
+//!   (`C_run` and the genesis set below the first applied manifest). No node
+//!   path builds it: the start-up audit still refuses every certificate.
+//!
+//! `tests/dormant.rs`, narrowed with the owner's authorization (2026-11-09,
+//! and for the verifier 2026-11-29), permits exactly that wiring: it fails on
+//! any other consumer, on the signer wiring using anything but the signer
+//! modules, on the verifier using anything but [`context`], on any other
+//! caller in the node, and on the wiring opening or driving a signer.
 //! The code exists so that the ratified *semantics* are implemented and tested
 //! before any bytes are reviewed; wiring it in is a separate, reviewed change.
 //!
@@ -63,6 +70,11 @@
 //! |--------|------|------------------|
 //! | Signer state (group A2) | the 413-byte `SignerStateV1` with the halt flag; the full-state mirror and context-bound proof digest; trimmed, re-verified side-file objects with the size bound; R0/R1 only; `PolkaProofV1`; recovery with `R > H`, floor `R + 1` and a verified resume certificate against the node's chain; permanent preservation of completed archives. **RATIFIED by the owner, 2026-10-23 (decision ledger, "2026-10-23 owner decisions (later)"); dormant:** the conflict archive as one unit (the files `conflict-H.{state,evidence,resume,receipt}`, never overwritten or deleted once completed; the 185-byte `RecoveryReceipt` and `SIGNER-RECOVERY/v1`; the resume-certificate evidence context; the archive durable before the recovered record; R1 over a halted mirror only with a verified matching archive). **ADOPTED by the owner, 2026-11-09 (decision ledger, B6: the nine enumerated elements, as one unit); dormant:** the persistence protocol G/P0/P1/P2; the file names `signer.v1`, `signer.v1.tmp`, `proof.tmp`, `proof-<hex>.v1`; the mirror's database key `finality/signer-mirror/v1`; the degraded open and orphan cleanup; conflict-evidence verification; the trimming of the resume certificate; the initialization refusals; successor floors above signed heights; the request bounds. Verified only within the bounds and limits of the ratification packet (§6–§7, summarised in #340). | [`signer_file`], [`proofs`], [`signer`] |
 //!
+//! | Rule | Adopted by the owner, 2026-11-29 (decision ledger, D1); dormant, no node path builds it | Implemented here |
+//! |------|------|------------------|
+//! | E-a | A vote or certificate binds to the commitment and validator set in force at its height: `C_run` below the first applied manifest's height, that manifest's commitment from it; the static genesis set under G2-d. | [`context`]; the manifest path is refused until its format is adopted (D2) |
+//! | E-cover | The finality constants that decide validity become COMMITTED configuration fields, ids allocated with #352. | Not here: census rows `PENDING finality-e-cover` (`crates/consensus/tests/data/consensus_constants_census.tsv`) |
+//!
 //! # Still unratified (deliberately absent)
 //!
 //! * Every other object layout: authorization manifest, handshake hint,
@@ -88,16 +100,19 @@
 //!
 //! # Before wiring
 //!
-//! When more of this is wired into a node path, add this crate to the
-//! constants-census list in `crates/consensus/tests/consensus_config_census.rs`
-//! (the signer wiring added it to the consensus-crate list; the constants
-//! census waits on whether its constants become committed configuration
-//! fields, E-cover, PROPOSED), and widen `tests/dormant.rs` only to the newly
-//! reviewed callers, in the same reviewed change.
+//! This crate is in the constants census
+//! (`crates/consensus/tests/consensus_config_census.rs`). Under E-cover
+//! (adopted with D1, 2026-11-29) the constants that decide whether a vote,
+//! certificate or polka proof verifies are classified `PENDING
+//! finality-e-cover`: committed configuration fields whose ids #352
+//! allocates. The census refuses a PENDING row once any of them is a field.
+//! When more of this is wired into a node path, widen `tests/dormant.rs` only
+//! to the newly reviewed callers, in the same reviewed change.
 
 pub mod bootstrap;
 pub mod certificate;
 pub mod containment;
+pub mod context;
 pub mod encoding;
 pub mod evidence;
 pub mod proofs;
