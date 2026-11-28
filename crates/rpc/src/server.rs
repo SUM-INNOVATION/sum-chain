@@ -4390,7 +4390,9 @@ impl SumChainApiServer for RpcServer {
         let daily_quota = store.get_daily_quota().map_err(|e| RpcError::Internal(e.to_string()))?;
         let max_message_size = store.get_max_message_size().map_err(|e| RpcError::Internal(e.to_string()))?;
         let min_trust_stake = store.get_min_trust_stake().map_err(|e| RpcError::Internal(e.to_string()))?;
-        let sponsorship_enabled = store.is_sponsorship_enabled().map_err(|e| RpcError::Internal(e.to_string()))?;
+        // The flag as execution applies it (an absent row reads as disabled).
+        let sponsorship_enabled = sumchain_state::messaging_view::sponsorship_enabled(&store)
+            .map_err(|e| RpcError::Internal(e.to_string()))?;
 
         Ok(MessagingConfigInfo {
             daily_quota,
@@ -5001,6 +5003,21 @@ impl SumChainApiServer for RpcServer {
         request: SubmitSponsoredMessageRequest,
     ) -> std::result::Result<SendTxResponse, jsonrpsee::types::ErrorObjectOwned> {
         use sumchain_primitives::{MessagingOperation, MessagingTxData, SponsoredMessage, TransactionV2};
+
+        // With sponsorship disabled, execution refuses every sponsored message
+        // ("Sponsorship disabled"), so the relay refuses it here instead of
+        // signing and broadcasting a transaction that can only fail. Same rule
+        // as execution; checked before the sponsor key is loaded.
+        let sponsorship_enabled =
+            sumchain_state::messaging_view::sponsorship_enabled(&MessagingStore::new(&self.db))
+                .map_err(|e| RpcError::Internal(e.to_string()))?;
+        if !sponsorship_enabled {
+            return Err(RpcError::TxRejected(
+                "sponsorship is disabled on this chain: a sponsored message would be refused at execution"
+                    .to_string(),
+            )
+            .into());
+        }
 
         // Load sponsor keypair from environment variable or default path
         let sponsor_key_path = std::env::var("SUMAIL_SPONSOR_KEY")
@@ -16317,5 +16334,104 @@ mod relay_read_order_tests {
             "the envelope nonce the committed block used is not taken again"
         );
         assert!(mempool.is_empty(), "the hook ran");
+    }
+}
+
+#[cfg(test)]
+mod sponsorship_reporting_tests {
+    //! `messaging_getConfig` reports sponsorship as execution applies it, and
+    //! the sponsored relay refuses, before loading the sponsor key, what
+    //! execution would refuse (one rule:
+    //! `sumchain_state::messaging_view::sponsorship_enabled_from_row`).
+    use super::*;
+    use std::collections::HashMap;
+    use sumchain_consensus::PoAEngine;
+    use sumchain_crypto::KeyPair;
+    use sumchain_genesis::{ChainParams, Genesis};
+    use sumchain_state::MempoolConfig;
+    use sumchain_storage::cf;
+    use sumchain_storage::messaging_store::config_keys;
+    use tempfile::TempDir;
+
+    fn server() -> (RpcServer, Arc<Database>, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let db = Arc::new(Database::open_default(dir.path()).unwrap());
+        let state = Arc::new(StateManager::new(db.clone(), 1));
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let validator = KeyPair::generate();
+        let genesis = Genesis::new(
+            1,
+            0,
+            vec![validator.public_key().to_base58()],
+            HashMap::from([(validator.address().to_base58(), 1_000_000u128)]),
+            ChainParams::with_v2_enabled(),
+        );
+        let engine = Arc::new(
+            PoAEngine::new(db.clone(), state.clone(), mempool.clone(), &genesis, Some(validator)).unwrap(),
+        );
+        let (tx_sender, _rx) = mpsc::channel(64);
+        let srv = RpcServer::new(db.clone(), state, mempool, engine, tx_sender, Arc::new(|| 0usize));
+        (srv, db, dir)
+    }
+
+    fn request() -> SubmitSponsoredMessageRequest {
+        let sender = KeyPair::generate();
+        SubmitSponsoredMessageRequest {
+            message_data: hex::encode([0u8; 8]),
+            recipient_hash: hex::encode([1u8; 32]),
+            signature: hex::encode([0u8; 64]),
+            sender_pubkey: hex::encode(sender.public_key().as_bytes()),
+            nonce: 0,
+            expiry: u64::MAX,
+            koppa_amount: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn get_config_reports_sponsorship_as_execution_applies_it() {
+        let (srv, db, _dir) = server();
+        // Absent: execution reads it as disabled, so the report says disabled.
+        assert!(MessagingStore::new(&db).sponsorship_enabled_row().unwrap().is_none());
+        assert!(!srv.messaging_get_config().await.unwrap().sponsorship_enabled);
+        // Explicitly enabled, then explicitly disabled.
+        MessagingStore::new(&db).set_sponsorship_enabled(true).unwrap();
+        assert!(srv.messaging_get_config().await.unwrap().sponsorship_enabled);
+        MessagingStore::new(&db).set_sponsorship_enabled(false).unwrap();
+        assert!(!srv.messaging_get_config().await.unwrap().sponsorship_enabled);
+        // A non-zero byte other than 1 reads as enabled, as execution's decoder does.
+        db.put(cf::MESSAGING_CONFIG, config_keys::SPONSORSHIP_ENABLED, &[2]).unwrap();
+        assert!(srv.messaging_get_config().await.unwrap().sponsorship_enabled);
+    }
+
+    #[tokio::test]
+    async fn sponsored_relay_refuses_before_key_load_while_sponsorship_is_absent_or_disabled() {
+        // The absent and disabled cases are refused before the sponsor key is
+        // loaded, so they never read SUMAIL_SPONSOR_KEY. The enabled case reads
+        // it (never writes it) and accepts whatever the relay answers past the
+        // sponsorship preflight, so another test setting it cannot change the
+        // outcome.
+        let (srv, db, _dir) = server();
+        for case in ["absent", "disabled"] {
+            if case == "disabled" {
+                MessagingStore::new(&db).set_sponsorship_enabled(false).unwrap();
+            }
+            let err = srv.messaging_submit_sponsored(request()).await.unwrap_err();
+            let msg = err.message().to_string();
+            assert!(
+                msg.contains("sponsorship is disabled"),
+                "{case}: expected the sponsorship refusal, got: {msg}"
+            );
+            assert!(!msg.contains("Sponsor key"), "{case}: must not have loaded the sponsor key: {msg}");
+        }
+        // Enabled: the relay gets past the sponsorship preflight (whatever it
+        // says next, it is not the sponsorship refusal).
+        MessagingStore::new(&db).set_sponsorship_enabled(true).unwrap();
+        if let Err(err) = srv.messaging_submit_sponsored(request()).await {
+            assert!(
+                !err.message().contains("sponsorship is disabled"),
+                "enabled: must not be the sponsorship refusal: {}",
+                err.message()
+            );
+        }
     }
 }

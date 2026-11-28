@@ -375,12 +375,13 @@ impl<'a> MessagingStore<'a> {
         )
     }
 
-    /// Check if gas sponsorship is enabled
-    pub fn is_sponsorship_enabled(&self) -> Result<bool> {
-        match self.db.get(cf::MESSAGING_CONFIG, config_keys::SPONSORSHIP_ENABLED)? {
-            Some(bytes) => Ok(bytes.first().copied() == Some(1)),
-            None => Ok(true), // Enabled by default
-        }
+    /// The stored sponsorship row, uninterpreted. How a present or absent row
+    /// reads is one rule, owned by execution:
+    /// `sumchain_state::messaging_view::sponsorship_enabled_from_row`.
+    /// (This store used to read an absent row as enabled while execution read
+    /// it as disabled, so the reported setting disagreed with execution.)
+    pub fn sponsorship_enabled_row(&self) -> Result<Option<Vec<u8>>> {
+        self.db.get(cf::MESSAGING_CONFIG, config_keys::SPONSORSHIP_ENABLED)
     }
 
     /// Set sponsorship enabled flag

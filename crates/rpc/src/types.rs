@@ -1941,7 +1941,9 @@ pub struct MessagingConfigInfo {
     pub max_message_size: u32,
     /// Minimum trust stake amount
     pub min_trust_stake: String,
-    /// Whether gas sponsorship is enabled
+    /// Whether gas sponsorship is enabled, as execution applies the flag: an
+    /// absent row reads as disabled (the committed default), any non-zero
+    /// stored byte as enabled.
     pub sponsorship_enabled: bool,
 }
 
