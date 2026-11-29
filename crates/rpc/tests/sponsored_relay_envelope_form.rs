@@ -3005,3 +3005,50 @@ async fn the_relay_refuses_a_payment_its_named_sender_cannot_fund() {
         .await
         .expect("the amount after the fee");
 }
+
+/// The sponsorship preflight, against a valid envelope the relay would carry:
+/// with the flag row absent or explicitly false the relay refuses
+/// (`TxRejected`, -32002) and nothing is signed into the pool; with it
+/// explicitly true (as `serve` stores it) the relay works as before: it loads
+/// its key, signs the wrapper with it, pools it and broadcasts it (the handler
+/// returns the hash only after the broadcast send succeeds).
+#[tokio::test]
+async fn the_relay_signs_and_broadcasts_only_while_sponsorship_is_enabled() {
+    use sumchain_storage::cf;
+    use sumchain_storage::messaging_store::config_keys;
+
+    for case in ["absent", "explicit false"] {
+        let s = serve(&genesis(None));
+        if case == "absent" {
+            s.db.delete(cf::MESSAGING_CONFIG, config_keys::SPONSORSHIP_ENABLED).unwrap();
+            assert_eq!(MessagingStore::new(&s.db).sponsorship_enabled_row().unwrap(), None);
+        } else {
+            MessagingStore::new(&s.db).set_sponsorship_enabled(false).unwrap();
+        }
+        let err = s
+            .relay(&v1(envelope(0, 1, None)))
+            .await
+            .expect_err("refused while sponsorship is disabled");
+        assert_eq!(err.code(), -32002, "{case}: {err}");
+        assert!(err.message().contains("sponsorship is disabled"), "{case}: {err}");
+        assert!(s.mempool.is_empty(), "{case}: nothing signed into the pool");
+    }
+
+    let s = serve(&genesis(None));
+    assert_eq!(
+        MessagingStore::new(&s.db).sponsorship_enabled_row().unwrap(),
+        Some(vec![1]),
+        "explicitly enabled"
+    );
+    let m = v1(envelope(0, 1, None));
+    let tx_hash = s.relay(&m).await.expect("relayed while enabled");
+    let pooled = s.mempool.select_for_block(100);
+    assert_eq!(pooled.len(), 1, "one wrapper pooled");
+    let tx = &pooled[0];
+    assert_eq!(tx.hash().to_hex(), tx_hash);
+    assert_eq!(tx.sender(), sponsor().address(), "the wrapper is the sponsor's");
+    assert_eq!(tx.public_key, *sponsor().public_key().as_bytes(), "signed with the loaded key");
+    sumchain_crypto::verify_bytes_strict(tx.signing_hash().as_bytes(), &tx.signature, &tx.public_key)
+        .expect("the sponsor's signature over the wrapper");
+    assert_eq!(relayed_envelopes(&s), vec![m], "carrying the sender's envelope unchanged");
+}
