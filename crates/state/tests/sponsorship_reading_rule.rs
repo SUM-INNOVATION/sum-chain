@@ -20,7 +20,8 @@ use track_a_support::*;
 
 #[test]
 fn the_rule_reads_an_absent_row_as_the_committed_default_and_any_nonzero_byte_as_enabled() {
-    assert!(!DEFAULT_SPONSORSHIP_ENABLED, "the committed default is disabled");
+    // Checked when the test compiles: the committed default is disabled.
+    const _: () = assert!(!DEFAULT_SPONSORSHIP_ENABLED, "the committed default is disabled");
     assert!(!sponsorship_enabled_from_row(None), "absent reads as disabled");
     assert!(sponsorship_enabled_from_row(Some(&[1])), "1 reads as enabled");
     assert!(!sponsorship_enabled_from_row(Some(&[0])), "0 reads as disabled");
