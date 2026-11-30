@@ -4391,7 +4391,7 @@ impl SumChainApiServer for RpcServer {
         let max_message_size = store.get_max_message_size().map_err(|e| RpcError::Internal(e.to_string()))?;
         let min_trust_stake = store.get_min_trust_stake().map_err(|e| RpcError::Internal(e.to_string()))?;
         // The flag as execution applies it (an absent row reads as disabled).
-        let sponsorship_enabled = sumchain_state::messaging_view::sponsorship_enabled(&store)
+        let sponsorship_enabled = sumchain_state::sponsorship_flag::sponsorship_enabled(&store)
             .map_err(|e| RpcError::Internal(e.to_string()))?;
 
         Ok(MessagingConfigInfo {
@@ -5009,7 +5009,7 @@ impl SumChainApiServer for RpcServer {
         // signing and broadcasting a transaction that can only fail. Same rule
         // as execution; checked before the sponsor key is loaded.
         let sponsorship_enabled =
-            sumchain_state::messaging_view::sponsorship_enabled(&MessagingStore::new(&self.db))
+            sumchain_state::sponsorship_flag::sponsorship_enabled(&MessagingStore::new(&self.db))
                 .map_err(|e| RpcError::Internal(e.to_string()))?;
         if !sponsorship_enabled {
             return Err(RpcError::TxRejected(
@@ -16562,7 +16562,7 @@ mod sponsorship_reporting_tests {
         let mut s = serve(Some(database_whose_sponsorship_read_fails()));
         // The shared reader propagates the storage error.
         assert!(
-            sumchain_state::messaging_view::sponsorship_enabled(&MessagingStore::new(&s.db))
+            sumchain_state::sponsorship_flag::sponsorship_enabled(&MessagingStore::new(&s.db))
                 .is_err(),
             "the reader must return the storage error, not a value"
         );

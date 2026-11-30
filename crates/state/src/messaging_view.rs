@@ -41,7 +41,6 @@ use sumchain_primitives::{
 };
 use sumchain_storage::cf;
 use sumchain_storage::exec_view::ExecutionView;
-use sumchain_storage::MessagingStore;
 use sumchain_storage::messaging_store::{
     blocked_key, config_keys, contact_key, daily_count_key, decode_balance, decode_bool,
     decode_inbox_filter, decode_message_event, decode_pending_payment, decode_public_key,
@@ -69,14 +68,6 @@ pub const DEFAULT_SPONSORSHIP_ENABLED: bool = false;
 /// is reported as enabled is what a block would execute.
 pub fn sponsorship_enabled_from_row(row: Option<&[u8]>) -> bool {
     row.map(decode_bool).unwrap_or(DEFAULT_SPONSORSHIP_ENABLED)
-}
-
-/// The sponsorship flag as execution applies it, read from committed state
-/// through a store (for readers outside execution).
-pub fn sponsorship_enabled(store: &MessagingStore<'_>) -> sumchain_storage::Result<bool> {
-    Ok(sponsorship_enabled_from_row(
-        store.sponsorship_enabled_row()?.as_deref(),
-    ))
 }
 
 impl MessagingExecutor {

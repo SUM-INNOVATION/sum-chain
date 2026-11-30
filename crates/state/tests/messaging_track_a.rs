@@ -1486,7 +1486,7 @@ fn value_is_conserved_and_a_sponsor_never_pays_value() {
             } else if pick == 1 {
                 // sponsorship toggled
                 let enabled =
-                    !sumchain_state::messaging_view::sponsorship_enabled(&c.store()).unwrap();
+                    !sumchain_state::sponsorship_flag::sponsorship_enabled(&c.store()).unwrap();
                 let tx = c.tx(
                     &admin(),
                     op(

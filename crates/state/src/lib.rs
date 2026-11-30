@@ -55,6 +55,7 @@ pub mod reorg_undo;
 pub mod retention_tracker_store;
 pub mod schema_validator;
 pub mod snapshot;
+pub mod sponsorship_flag;
 pub mod staking_executor;
 pub mod staking_view;
 pub mod state;

@@ -11,9 +11,8 @@ mod track_a_support;
 
 use sumchain_primitives::messaging::{RegisterPublicKeyData, SetSponsorshipEnabledData};
 use sumchain_primitives::{MessagingOperation, TxStatus};
-use sumchain_state::messaging_view::{
-    sponsorship_enabled, sponsorship_enabled_from_row, DEFAULT_SPONSORSHIP_ENABLED,
-};
+use sumchain_state::messaging_view::{sponsorship_enabled_from_row, DEFAULT_SPONSORSHIP_ENABLED};
+use sumchain_state::sponsorship_flag::sponsorship_enabled;
 use sumchain_storage::cf;
 use sumchain_storage::messaging_store::config_keys;
 use track_a_support::*;
