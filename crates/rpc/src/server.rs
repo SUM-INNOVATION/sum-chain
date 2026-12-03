@@ -4390,7 +4390,9 @@ impl SumChainApiServer for RpcServer {
         let daily_quota = store.get_daily_quota().map_err(|e| RpcError::Internal(e.to_string()))?;
         let max_message_size = store.get_max_message_size().map_err(|e| RpcError::Internal(e.to_string()))?;
         let min_trust_stake = store.get_min_trust_stake().map_err(|e| RpcError::Internal(e.to_string()))?;
-        let sponsorship_enabled = store.is_sponsorship_enabled().map_err(|e| RpcError::Internal(e.to_string()))?;
+        // The flag as execution applies it (an absent row reads as disabled).
+        let sponsorship_enabled = sumchain_state::sponsorship_flag::sponsorship_enabled(&store)
+            .map_err(|e| RpcError::Internal(e.to_string()))?;
 
         Ok(MessagingConfigInfo {
             daily_quota,
@@ -5002,7 +5004,24 @@ impl SumChainApiServer for RpcServer {
     ) -> std::result::Result<SendTxResponse, jsonrpsee::types::ErrorObjectOwned> {
         use sumchain_primitives::{MessagingOperation, MessagingTxData, SponsoredMessage, TransactionV2};
 
+        // With sponsorship disabled, execution refuses every sponsored message
+        // ("Sponsorship disabled"), so the relay refuses it here instead of
+        // signing and broadcasting a transaction that can only fail. Same rule
+        // as execution; checked before the sponsor key is loaded.
+        let sponsorship_enabled =
+            sumchain_state::sponsorship_flag::sponsorship_enabled(&MessagingStore::new(&self.db))
+                .map_err(|e| RpcError::Internal(e.to_string()))?;
+        if !sponsorship_enabled {
+            return Err(RpcError::TxRejected(
+                "sponsorship is disabled on this chain: a sponsored message would be refused at execution"
+                    .to_string(),
+            )
+            .into());
+        }
+
         // Load sponsor keypair from environment variable or default path
+        #[cfg(test)]
+        relay_stages::record("key_load");
         let sponsor_key_path = std::env::var("SUMAIL_SPONSOR_KEY")
             .unwrap_or_else(|_| "keys/sumail.json".to_string());
 
@@ -5287,6 +5306,8 @@ impl SumChainApiServer for RpcServer {
         );
 
         // Sign the transaction with sponsor's key
+        #[cfg(test)]
+        relay_stages::record("sign");
         let signing_hash = tx.signing_hash();
         let signature = sumchain_crypto::sign(signing_hash.as_bytes(), sponsor_keypair.private_key());
         let signed_tx = SignedTransaction::new_v2(
@@ -5305,6 +5326,8 @@ impl SumChainApiServer for RpcServer {
         drop(relay_guard);
 
         // Broadcast to network
+        #[cfg(test)]
+        relay_stages::record("broadcast");
         self.tx_sender
             .send(signed_tx)
             .await
@@ -16317,5 +16340,246 @@ mod relay_read_order_tests {
             "the envelope nonce the committed block used is not taken again"
         );
         assert!(mempool.is_empty(), "the hook ran");
+    }
+}
+
+/// The stages of `messaging_submitSponsored` a unit test can observe: the key
+/// load, the signing and the broadcast, recorded per thread (a `#[tokio::test]`
+/// runs its handler on its own thread). Compiled only for this crate's unit
+/// tests; a release build has no recorder and no call to it.
+#[cfg(test)]
+mod relay_stages {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SEEN: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(stage: &'static str) {
+        SEEN.with(|s| s.borrow_mut().push(stage));
+    }
+
+    /// The stages recorded on this thread since the last call, cleared.
+    pub(super) fn take() -> Vec<&'static str> {
+        SEEN.with(|s| std::mem::take(&mut *s.borrow_mut()))
+    }
+}
+
+#[cfg(test)]
+mod sponsorship_reporting_tests {
+    //! `messaging_getConfig` reports sponsorship as execution applies it, and
+    //! the sponsored relay refuses, before loading the sponsor key, signing or
+    //! broadcasting, what execution would refuse (one rule:
+    //! `sumchain_state::messaging_view::sponsorship_enabled_from_row`). A
+    //! storage error reading the flag is an error, never "disabled".
+    use super::*;
+    use std::collections::HashMap;
+    use sumchain_consensus::PoAEngine;
+    use sumchain_crypto::KeyPair;
+    use sumchain_genesis::{ChainParams, Genesis};
+    use sumchain_state::MempoolConfig;
+    use sumchain_storage::cf;
+    use sumchain_storage::messaging_store::config_keys;
+    use tempfile::TempDir;
+    use tokio::sync::mpsc::error::TryRecvError;
+
+    /// JSON-RPC codes of `RpcError::TxRejected` and `RpcError::Internal`.
+    const TX_REJECTED: i32 = -32002;
+    const INTERNAL: i32 = -32603;
+
+    struct Served {
+        srv: RpcServer,
+        /// The database the RPC server reads.
+        db: Arc<Database>,
+        mempool: Arc<Mempool>,
+        /// The broadcast channel's receiving end: whatever the relay
+        /// broadcasts arrives here.
+        broadcast: mpsc::Receiver<SignedTransaction>,
+        _dirs: Vec<TempDir>,
+    }
+
+    /// A server whose RPC reads `rpc_db` (a fresh database when `None`); the
+    /// engine and state run over their own fresh database.
+    fn serve(rpc_db: Option<(Arc<Database>, TempDir)>) -> Served {
+        let dir = TempDir::new().unwrap();
+        let chain_db = Arc::new(Database::open_default(dir.path()).unwrap());
+        let state = Arc::new(StateManager::new(chain_db.clone(), 1));
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let validator = KeyPair::generate();
+        let genesis = Genesis::new(
+            1,
+            0,
+            vec![validator.public_key().to_base58()],
+            HashMap::from([(validator.address().to_base58(), 1_000_000u128)]),
+            ChainParams::with_v2_enabled(),
+        );
+        let engine = Arc::new(
+            PoAEngine::new(
+                chain_db.clone(),
+                state.clone(),
+                mempool.clone(),
+                &genesis,
+                Some(validator),
+            )
+            .unwrap(),
+        );
+        let (db, mut dirs) = match rpc_db {
+            Some((db, rpc_dir)) => (db, vec![rpc_dir]),
+            None => (chain_db, vec![]),
+        };
+        dirs.push(dir);
+        let (tx_sender, broadcast) = mpsc::channel(64);
+        let srv = RpcServer::new(
+            db.clone(),
+            state,
+            mempool.clone(),
+            engine,
+            tx_sender,
+            Arc::new(|| 0usize),
+        );
+        Served { srv, db, mempool, broadcast, _dirs: dirs }
+    }
+
+    fn request() -> SubmitSponsoredMessageRequest {
+        let sender = KeyPair::generate();
+        SubmitSponsoredMessageRequest {
+            message_data: hex::encode([0u8; 8]),
+            recipient_hash: hex::encode([1u8; 32]),
+            signature: hex::encode([0u8; 64]),
+            sender_pubkey: hex::encode(sender.public_key().as_bytes()),
+            nonce: 0,
+            expiry: u64::MAX,
+            koppa_amount: None,
+        }
+    }
+
+    /// Nothing was signed into the pool or broadcast.
+    fn assert_nothing_relayed(s: &mut Served, case: &str) {
+        assert!(s.mempool.is_empty(), "{case}: nothing may enter the pool");
+        assert!(
+            matches!(s.broadcast.try_recv(), Err(TryRecvError::Empty)),
+            "{case}: nothing may be broadcast"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_config_reports_sponsorship_as_execution_applies_it() {
+        let s = serve(None);
+        // Absent: execution reads it as disabled, so the report says disabled.
+        assert!(MessagingStore::new(&s.db).sponsorship_enabled_row().unwrap().is_none());
+        assert!(!s.srv.messaging_get_config().await.unwrap().sponsorship_enabled);
+        // Explicitly enabled, then explicitly disabled.
+        MessagingStore::new(&s.db).set_sponsorship_enabled(true).unwrap();
+        assert!(s.srv.messaging_get_config().await.unwrap().sponsorship_enabled);
+        MessagingStore::new(&s.db).set_sponsorship_enabled(false).unwrap();
+        assert!(!s.srv.messaging_get_config().await.unwrap().sponsorship_enabled);
+        // A non-zero byte other than 1 reads as enabled, as execution's decoder does.
+        s.db.put(cf::MESSAGING_CONFIG, config_keys::SPONSORSHIP_ENABLED, &[2]).unwrap();
+        assert!(s.srv.messaging_get_config().await.unwrap().sponsorship_enabled);
+    }
+
+    #[tokio::test]
+    async fn absent_or_false_is_refused_before_key_load_signing_or_broadcast() {
+        let mut s = serve(None);
+        for case in ["absent", "explicit false"] {
+            if case == "explicit false" {
+                MessagingStore::new(&s.db).set_sponsorship_enabled(false).unwrap();
+            }
+            relay_stages::take();
+            let err = s.srv.messaging_submit_sponsored(request()).await.unwrap_err();
+            assert_eq!(err.code(), TX_REJECTED, "{case}: {err:?}");
+            assert!(
+                err.message().contains("sponsorship is disabled"),
+                "{case}: expected the sponsorship refusal, got: {}",
+                err.message()
+            );
+            assert_eq!(
+                relay_stages::take(),
+                Vec::<&str>::new(),
+                "{case}: no key load, no signing, no broadcast"
+            );
+            assert_nothing_relayed(&mut s, case);
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_true_proceeds_to_the_key_load_as_before() {
+        // The request is not a valid envelope, so whatever the key load finds
+        // (this test neither sets nor reads SUMAIL_SPONSOR_KEY itself), the
+        // relay stops after it and before signing. The full signed and
+        // broadcast path with the flag enabled is
+        // `tests/sponsored_relay_envelope_form.rs`.
+        let mut s = serve(None);
+        MessagingStore::new(&s.db).set_sponsorship_enabled(true).unwrap();
+        relay_stages::take();
+        let err = s.srv.messaging_submit_sponsored(request()).await.unwrap_err();
+        assert!(
+            !err.message().contains("sponsorship is disabled"),
+            "enabled: must not be the sponsorship refusal: {}",
+            err.message()
+        );
+        assert_eq!(
+            relay_stages::take(),
+            vec!["key_load"],
+            "enabled: the relay reached the key load"
+        );
+        assert_nothing_relayed(&mut s, "enabled, invalid envelope");
+    }
+
+    /// A database whose stored sponsorship row cannot be read: the row is
+    /// compacted into a table file and the first byte of its key in that
+    /// file's data block is flipped, so reading it fails the block checksum,
+    /// a real storage error. The file's key range holds only that row, so the
+    /// other configuration reads never open it.
+    fn database_whose_sponsorship_read_fails() -> (Arc<Database>, TempDir) {
+        let dir = TempDir::new().unwrap();
+        {
+            let db = Database::open_default(dir.path()).unwrap();
+            MessagingStore::new(&db).set_sponsorship_enabled(true).unwrap();
+            // Compaction flushes the family's memtable into a table file.
+            db.compact().unwrap();
+        }
+        let key = config_keys::SPONSORSHIP_ENABLED;
+        let mut corrupted = 0;
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "sst") {
+                let mut bytes = std::fs::read(&path).unwrap();
+                if let Some(at) = bytes.windows(key.len()).position(|w| w == key) {
+                    bytes[at] ^= 0xff;
+                    std::fs::write(&path, &bytes).unwrap();
+                    corrupted += 1;
+                }
+            }
+        }
+        assert!(corrupted >= 1, "the sponsorship row must have reached a table file");
+        let db = Arc::new(Database::open_default(dir.path()).unwrap());
+        (db, dir)
+    }
+
+    #[tokio::test]
+    async fn a_storage_error_reading_the_flag_is_an_internal_error_not_disabled() {
+        let mut s = serve(Some(database_whose_sponsorship_read_fails()));
+        // The shared reader propagates the storage error.
+        assert!(
+            sumchain_state::sponsorship_flag::sponsorship_enabled(&MessagingStore::new(&s.db))
+                .is_err(),
+            "the reader must return the storage error, not a value"
+        );
+        // messaging_getConfig: an internal error, not `sponsorship_enabled: false`.
+        let err = s.srv.messaging_get_config().await.unwrap_err();
+        assert_eq!(err.code(), INTERNAL, "getConfig: {err:?}");
+        // The relay: an internal error, not the sponsorship refusal, and
+        // nothing loaded, signed or broadcast.
+        relay_stages::take();
+        let err = s.srv.messaging_submit_sponsored(request()).await.unwrap_err();
+        assert_eq!(err.code(), INTERNAL, "relay: {err:?}");
+        assert!(
+            !err.message().contains("sponsorship is disabled"),
+            "relay: a read error must not read as disabled: {}",
+            err.message()
+        );
+        assert_eq!(relay_stages::take(), Vec::<&str>::new(), "relay: stopped at the read");
+        assert_nothing_relayed(&mut s, "read error");
     }
 }

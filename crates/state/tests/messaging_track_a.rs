@@ -1485,7 +1485,8 @@ fn value_is_conserved_and_a_sponsor_never_pays_value() {
                 assert_eq!(r.status, TxStatus::Success, "seed {seed} step {step}");
             } else if pick == 1 {
                 // sponsorship toggled
-                let enabled = !c.store().is_sponsorship_enabled().unwrap();
+                let enabled =
+                    !sumchain_state::sponsorship_flag::sponsorship_enabled(&c.store()).unwrap();
                 let tx = c.tx(
                     &admin(),
                     op(

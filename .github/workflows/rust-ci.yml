@@ -131,6 +131,14 @@ jobs:
       - name: cargo-deny — license / source / duplicate policy
         run: cargo deny --locked check licenses sources bans
 
+      # The scoped RUSTSEC-2026-0620 exception in .cargo/audit.toml (curve25519-dalek
+      # 4.1.3, AVX-512 backend) holds only while its premises do: the reviewed
+      # 4.1.3 alone in Cargo.lock, the pinned stable toolchain on every build
+      # path, and no backend, CPU or target-feature override. This fails the job
+      # as soon as one stops holding, before the advisory check runs.
+      - name: curve25519-dalek guard (scoped RUSTSEC-2026-0620 exception)
+        run: sh scripts/check-curve25519-dalek-exception.sh
+
       - name: cargo-audit — RustSec advisories (fails on any advisory not tracked in .cargo/audit.toml)
         run: cargo audit
 

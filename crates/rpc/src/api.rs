@@ -1136,7 +1136,9 @@ pub trait SumChainApi {
     // SRC-201 Messaging Endpoints
     // ========================================================================
 
-    /// Get messaging configuration
+    /// Get messaging configuration. `sponsorship_enabled` is the flag as
+    /// execution applies it: with no stored row it is `false`, because
+    /// execution then refuses every sponsored message.
     #[method(name = "messaging_getConfig")]
     async fn messaging_get_config(
         &self,
@@ -1374,6 +1376,10 @@ pub trait SumChainApi {
     /// (and this wrapper's fee, when the sender is the relay's own key). The
     /// block re-checks: an envelope its sender cannot fund there is a charged
     /// refusal that spends the sender's nonce. The sponsor pays only the fee.
+    ///
+    /// While sponsorship is disabled (including when no flag has ever been
+    /// stored), the relay refuses with `TxRejected` before loading its key:
+    /// execution would refuse the message.
     #[method(name = "messaging_submitSponsored")]
     async fn messaging_submit_sponsored(
         &self,

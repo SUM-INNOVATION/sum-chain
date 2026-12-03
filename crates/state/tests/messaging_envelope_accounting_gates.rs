@@ -897,7 +897,7 @@ impl Chain {
                 .all(|r| r.status == sumchain_primitives::TxStatus::Success),
             "{receipts:?}"
         );
-        assert!(self.store().is_sponsorship_enabled().unwrap());
+        assert!(sumchain_state::sponsorship_flag::sponsorship_enabled(&self.store()).unwrap());
     }
 
     /// Close every handle and reopen the database, as a restarted node does.

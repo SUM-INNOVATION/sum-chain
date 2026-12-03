@@ -61,6 +61,15 @@ use crate::{Result, StateError};
 /// Named so the consensus configuration (#268) commits to it.
 pub const DEFAULT_SPONSORSHIP_ENABLED: bool = false;
 
+/// The one rule for reading the sponsorship flag: a stored byte that is non-zero
+/// is enabled, and an absent row is [`DEFAULT_SPONSORSHIP_ENABLED`]. Execution
+/// applies it, and every reader outside execution (the RPC's configuration
+/// report and the relay's preflight) must apply exactly this rule, so that what
+/// is reported as enabled is what a block would execute.
+pub fn sponsorship_enabled_from_row(row: Option<&[u8]>) -> bool {
+    row.map(decode_bool).unwrap_or(DEFAULT_SPONSORSHIP_ENABLED)
+}
+
 impl MessagingExecutor {
     // ── Config ──────────────────────────────────────────────────────────────
 
@@ -99,9 +108,9 @@ impl MessagingExecutor {
 
     /// Anything non-zero is true, which is what the committed reader did.
     pub fn v_is_sponsorship_enabled(view: &ExecutionView<'_, '_>) -> Result<bool> {
-        Ok(Self::cfg(view, config_keys::SPONSORSHIP_ENABLED)?
-            .map(|b| decode_bool(&b))
-            .unwrap_or(DEFAULT_SPONSORSHIP_ENABLED))
+        Ok(sponsorship_enabled_from_row(
+            Self::cfg(view, config_keys::SPONSORSHIP_ENABLED)?.as_deref(),
+        ))
     }
 
     pub fn v_set_sponsorship_enabled(
