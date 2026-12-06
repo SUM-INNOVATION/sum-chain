@@ -17,7 +17,23 @@
 
 use std::collections::HashSet;
 
-use sumchain_genesis::{ChainParams, Genesis};
+use sumchain_genesis::{ChainParams, Genesis, GenesisError};
+
+/// Gates declared on `ChainParams` that are deliberately NOT folded into the
+/// activation digest, because they are not allocated in any
+/// consensus-configuration schema yet. A closed list.
+///
+/// `registry_enabled_from_height` is the C5 registry gate A (#128, dormant;
+/// the schema allocation is provisional). Every genesis document load refuses
+/// it when set (`ChainParams::refuse_unallocated_registry_ingress`, through
+/// `Genesis::validate`), so every loadable genesis holds `None` and no two
+/// validators can disagree about it. Folding it into `activation_heights()`
+/// now would need a schema field id for it and would change the activation
+/// and protocol digests of every chain while it is dormant. At allocation the
+/// gate joins `activation_heights()` with its field id in the same change, and
+/// this list empties. `unallocated_gates_are_refused_at_genesis_load` keeps the
+/// exemption honest.
+const DECLARED_BUT_UNALLOCATED: &[&str] = &["registry_enabled_from_height"];
 
 /// A genesis that parses: two real validator keys and one real allocation.
 fn genesis(params: ChainParams) -> Genesis {
@@ -35,16 +51,9 @@ fn genesis(params: ChainParams) -> Genesis {
     )
 }
 
-/// Every `*_from_height` gate declared on `ChainParams` is folded into the
-/// digest.
-///
-/// Read out of the SOURCE rather than out of a list maintained beside it. A
-/// gate added to `ChainParams` and forgotten in `activation_heights` would
-/// otherwise be a height two validators could silently disagree about while
-/// their digests agreed — the exact failure this value exists to expose,
-/// reintroduced by the value itself.
-#[test]
-fn every_activation_height_is_covered_by_the_digest() {
+/// The `*_from_height: Option<u64>` gates declared on `ChainParams`, read out
+/// of the source.
+fn declared_gates() -> HashSet<String> {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/lib.rs"))
         .expect("read the ChainParams declaration");
 
@@ -70,6 +79,29 @@ fn every_activation_height_is_covered_by_the_digest() {
          matching rather than that the gates disappeared",
         declared.len()
     );
+    declared
+}
+
+/// Every `*_from_height` gate declared on `ChainParams` is folded into the
+/// digest, except the closed list [`DECLARED_BUT_UNALLOCATED`], none of which
+/// is folded.
+///
+/// Read out of the SOURCE rather than out of a list maintained beside it. A
+/// gate added to `ChainParams` and forgotten in `activation_heights` would
+/// otherwise be a height two validators could silently disagree about while
+/// their digests agreed — the exact failure this value exists to expose,
+/// reintroduced by the value itself.
+#[test]
+fn every_activation_height_is_covered_by_the_digest() {
+    let declared = declared_gates();
+    let unallocated: HashSet<String> =
+        DECLARED_BUT_UNALLOCATED.iter().map(|n| n.to_string()).collect();
+    let dead: Vec<_> = unallocated.difference(&declared).collect();
+    assert!(
+        dead.is_empty(),
+        "these exemptions name no gate declared on ChainParams (renamed or \
+         removed?): {dead:?}"
+    );
 
     let covered: HashSet<String> = ChainParams::default()
         .activation_heights()
@@ -77,7 +109,16 @@ fn every_activation_height_is_covered_by_the_digest() {
         .map(|(name, _)| name.to_string())
         .collect();
 
-    let missing: Vec<_> = declared.difference(&covered).collect();
+    let folded_unallocated: Vec<_> = unallocated.intersection(&covered).collect();
+    assert!(
+        folded_unallocated.is_empty(),
+        "these gates are folded into the digest and still listed as \
+         unallocated; remove them from DECLARED_BUT_UNALLOCATED: \
+         {folded_unallocated:?}"
+    );
+
+    let expected: HashSet<String> = declared.difference(&unallocated).cloned().collect();
+    let missing: Vec<_> = expected.difference(&covered).collect();
     assert!(
         missing.is_empty(),
         "these gates are declared on ChainParams and not folded into the \
@@ -90,6 +131,31 @@ fn every_activation_height_is_covered_by_the_digest() {
         "these names are folded into the digest and no longer exist on \
          ChainParams: {stale:?}"
     );
+}
+
+/// Each exempt gate is refused when a genesis document sets it, naming that
+/// field, so every loadable genesis holds `None` for it. A gate that could be
+/// loaded set must be folded into the digest instead.
+#[test]
+fn unallocated_gates_are_refused_at_genesis_load() {
+    for &name in DECLARED_BUT_UNALLOCATED {
+        let mut params = ChainParams::default();
+        match name {
+            "registry_enabled_from_height" => params.registry_enabled_from_height = Some(1),
+            other => panic!("no setter for the exempt gate {other}: add one beside its exemption"),
+        }
+        let g = genesis(params);
+        match g.validate() {
+            Err(GenesisError::RegistryIngressNotAllocated { field }) => {
+                assert_eq!(field, name, "the refusal names the gate")
+            }
+            other => panic!("{name} set: a genesis document load must refuse it, got {other:?}"),
+        }
+        assert!(
+            Genesis::from_json(&g.to_json().unwrap()).is_err(),
+            "{name} set: from_json must refuse it too"
+        );
+    }
 }
 
 /// The digest is a function of the configuration, not of the process that
