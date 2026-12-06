@@ -311,6 +311,25 @@ pub enum GenesisError {
          block budget must be at least the deploy ceiling"
     )]
     BlockContractGasBelowDeployCeiling { budget: u64, deploy: u64 },
+
+    /// C5 registry ingress (#128) is dormant. Its activation gate, its governance
+    /// parameters and the test-only limit override are not allocated in any
+    /// consensus-configuration schema this binary writes, so a genesis document
+    /// that sets any of them is refused at load
+    /// ([`ChainParams::refuse_unallocated_registry_ingress`]): the dormant code
+    /// paths cannot be reached on a live chain until the allocation is ratified.
+    #[error(
+        "{field} is set, but the C5 registry ingress parameters are not allocated in any \
+         consensus-configuration schema this binary writes (dormant, provisional): refused"
+    )]
+    RegistryIngressNotAllocated { field: &'static str },
+
+    /// A load-time rule for the C5 registry gate A (#128, README §16 §1.4)
+    /// fails. Dormant: every genesis document load refuses the gate outright
+    /// first ([`GenesisError::RegistryIngressNotAllocated`]); these rules are
+    /// what the activation change applies in its place.
+    #[error("registry_enabled_from_height = {gate} refused: {rule}")]
+    RegistryGateLoadRule { gate: u64, rule: &'static str },
 }
 
 pub type Result<T> = std::result::Result<T, GenesisError>;
@@ -3231,6 +3250,27 @@ pub struct ChainParams {
     /// values, never before.
     #[serde(default)]
     pub max_contract_deploy_gas: Option<u64>,
+
+    /// C5 registry ingress (#128, dormant; #348 README §16): the registry
+    /// activation gate A (provisional name). Below A a block carrying a
+    /// governance operation 8 or 9 is invalid; from A they execute and the
+    /// state root folds P(h) and R(h). Not in `activation_heights()`, not
+    /// allocated in any consensus-configuration schema (the allocation is
+    /// provisional), so a genesis document load refuses it if set
+    /// ([`ChainParams::refuse_unallocated_registry_ingress`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_enabled_from_height: Option<u64>,
+    /// C5 (dormant; refused if set): T_min (no value is proposed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_min_timelock_blocks: Option<u64>,
+    /// C5 (dormant; refused if set): W (no value is proposed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_max_approval_window: Option<u64>,
+    /// Tests only (refused if set in a genesis): overrides the compiled `REGISTRY_LIMITS`
+    /// (max_records, max_ops_per_block) to model a binary built with other
+    /// limits. Never in a production binary: the limits are compiled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_test_limits: Option<(u32, u16)>,
 }
 
 fn default_inference_verifier_unbonding_period_blocks() -> u64 {
@@ -3676,6 +3716,11 @@ impl Default for ChainParams {
             max_block_contract_gas: None,
             // No separate deploy ceiling: deploys stay bounded by max_contract_gas.
             max_contract_deploy_gas: None,
+            // C5 registry ingress: dormant, no gate.
+            registry_enabled_from_height: None,
+            registry_min_timelock_blocks: None,
+            registry_max_approval_window: None,
+            registry_test_limits: None,
         }
     }
 }
@@ -3733,6 +3778,86 @@ impl ChainParams {
     /// Without the validator set, the #126 topology guard cannot run here; it
     /// runs in [`Genesis::validate`], which passes the set. The compute-pool
     /// gate is refused further down either way.
+    /// C5 registry ingress (#128) is dormant: refuse a genesis document that
+    /// sets the registry gate, T_min, W or the test-only limit override. None
+    /// is allocated in any consensus-configuration schema this binary writes,
+    /// so a genesis that set one would change execution without changing any
+    /// digest.
+    ///
+    /// Called by [`Genesis::validate`], the check every genesis document load
+    /// runs ([`Genesis::from_file`], [`Genesis::from_json`]); every node
+    /// command builds its chain parameters from such a load, so no chain can
+    /// set these. It is not part of [`Self::validate`], the runtime activation
+    /// check, so that tests which build a chain in memory with
+    /// [`Genesis::new`] can model the activation; nothing in production
+    /// constructs chain parameters that way.
+    pub fn refuse_unallocated_registry_ingress(&self) -> Result<()> {
+        for (field, set) in [
+            ("registry_enabled_from_height", self.registry_enabled_from_height.is_some()),
+            ("registry_min_timelock_blocks", self.registry_min_timelock_blocks.is_some()),
+            ("registry_max_approval_window", self.registry_max_approval_window.is_some()),
+            ("registry_test_limits", self.registry_test_limits.is_some()),
+        ] {
+            if set {
+                return Err(GenesisError::RegistryIngressNotAllocated { field });
+            }
+        }
+        Ok(())
+    }
+
+    /// C5 registry ingress (#128): the load-time rules for the registry gate
+    /// A (README §16 §1.4), checked in this order:
+    ///
+    /// 1. the test-only limit override is never loaded;
+    /// 2. with A set: T_min and W are both set;
+    /// 3. `governance` is set, and `governance_enabled_from_height` is set and
+    ///    at most A;
+    /// 4. `application_journal_enabled_from_height` is set and at most A;
+    /// 5. A is above [`REGISTRY_GATE_LEGACY_ROOT_HEIGHT`], below which an
+    ///    imported root is adopted rather than verified, so the root fold of
+    ///    P(h) and R(h) would bind nothing;
+    /// 6. `peer_protocol_declaration_required_from_height` is set and at most A.
+    ///
+    /// With A unset nothing else is required. DORMANT: every genesis document
+    /// load refuses every C5 field first
+    /// ([`Self::refuse_unallocated_registry_ingress`]), because the fields are
+    /// not allocated in any consensus-configuration schema. The activation
+    /// change replaces that refusal with this check; until then it is called
+    /// by tests only. The value ranges of T_min and W are the wire's
+    /// (`RegistryIngressParams::validate`), applied at execution.
+    pub fn check_registry_gate_load_rules(&self) -> Result<()> {
+        if self.registry_test_limits.is_some() {
+            return Err(GenesisError::RegistryIngressNotAllocated {
+                field: "registry_test_limits",
+            });
+        }
+        let Some(gate) = self.registry_enabled_from_height else {
+            return Ok(());
+        };
+        let refuse = |rule| Err(GenesisError::RegistryGateLoadRule { gate, rule });
+        if self.registry_min_timelock_blocks.is_none() || self.registry_max_approval_window.is_none() {
+            return refuse("registry_min_timelock_blocks and registry_max_approval_window must both be set");
+        }
+        if self.governance.is_none() {
+            return refuse("governance must be set");
+        }
+        if !matches!(self.governance_enabled_from_height, Some(g) if g <= gate) {
+            return refuse("governance_enabled_from_height must be set and at most the registry gate");
+        }
+        if !matches!(self.application_journal_enabled_from_height, Some(j) if j <= gate) {
+            return refuse("application_journal_enabled_from_height must be set and at most the registry gate");
+        }
+        if gate <= REGISTRY_GATE_LEGACY_ROOT_HEIGHT {
+            return refuse("the registry gate must be above the legacy root compatibility height 496720");
+        }
+        if !matches!(self.peer_protocol_declaration_required_from_height, Some(p) if p <= gate) {
+            return refuse(
+                "peer_protocol_declaration_required_from_height must be set and at most the registry gate",
+            );
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.validate_over(None)
     }
@@ -4474,6 +4599,12 @@ impl ChainParams {
 /// actually read. A gate added there and not here would be a rule change this
 /// deadline does not see; a merge that dropped one from either side is caught
 /// by the same test.
+/// The height up to which an imported block's state root is adopted rather
+/// than verified: `sumchain_storage::candidate::LEGACY_ROOT_COMPATIBILITY_HEIGHT`,
+/// mirrored here because this crate cannot depend on storage. A state test
+/// pins the two equal. The C5 registry gate A must be above it (README §16 §1.4).
+pub const REGISTRY_GATE_LEGACY_ROOT_HEIGHT: u64 = 496_720;
+
 pub const REMEDIATION_GATES: &[&str] = &[
     "nft_receipt_failure_enabled_from_height",
     "docclass_stake_escrow_enabled_from_height",
@@ -4989,6 +5120,10 @@ impl Genesis {
 
     /// Validate the genesis configuration
     pub fn validate(&self) -> Result<()> {
+        // C5 registry ingress (#128): dormant, not allocated. First, so a
+        // document that sets one hears this before any other rule.
+        self.params.refuse_unallocated_registry_ingress()?;
+
         self.check_validator_rules()?;
 
         // Every allocation key parses, and no account is allocated twice under

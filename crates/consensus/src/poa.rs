@@ -287,6 +287,10 @@ impl PoAEngine {
         // `Genesis::new` builds a genesis without validating it.
         check_protocol_v1(genesis)?;
 
+        // C5 (dormant): the registry freeze startup comparison, beside the
+        // node's other startup checks.
+        sumchain_state::registry_ingress::check_registry_freeze_in_db(&db, &genesis.params)
+            .map_err(ConsensusError::Genesis)?;
         let executor = BlockExecutor::new(state.clone(), db.clone(), genesis.params.clone());
         let executor = Arc::new(match &membership {
             None => executor,
@@ -1043,6 +1047,15 @@ impl PoAEngine {
             transactions,
             |a| sumchain_state::committed_contract_code_len(&self.db, a),
         );
+        // C5 registry ingress (dormant, R<A> and the per-block cap): below the
+        // registry gate a governance operation 8 or 9 is skipped, and from it
+        // a 9th and later are, each with its sender's later transactions; an
+        // importer would refuse the block. Skipped ones stay in the mempool.
+        let transactions = sumchain_state::registry_ingress::select_registry_ops_for_block(
+            &self.params,
+            next_height,
+            transactions,
+        );
         // ── one screening pass, BEFORE the fitting loop ─────────────────────
         //
         // The loop below learns about exactly ONE refusing transaction per
@@ -1712,6 +1725,18 @@ impl PoAEngine {
             ))
         })?;
         let accumulator = accepted.accumulator();
+        // C5 registry freeze (dormant): bind at the first publish at or above A.
+        let accepted = match sumchain_state::registry_ingress::freeze_row_for_publish(
+            &self.db,
+            &self.params,
+            height,
+        )? {
+            Some(row) => accepted.with_publication_meta(
+                sumchain_state::registry_ingress::REGISTRY_FREEZE_META_KEY,
+                &row,
+            ),
+            None => accepted,
+        };
 
         accepted.publish().map_err(|e| {
             ConsensusError::InvalidBlock(format!(
@@ -1829,6 +1854,18 @@ impl PoAEngine {
                     ))
                 })?;
                 let accumulator = accepted.accumulator();
+                // C5 registry freeze (dormant): bind at the first publish at or above A.
+                let accepted = match sumchain_state::registry_ingress::freeze_row_for_publish(
+                    &self.db,
+                    &self.params,
+                    height,
+                )? {
+                    Some(row) => accepted.with_publication_meta(
+                        sumchain_state::registry_ingress::REGISTRY_FREEZE_META_KEY,
+                        &row,
+                    ),
+                    None => accepted,
+                };
 
                 // One batch: state, block by hash and height, transactions,
                 // receipts, both indexes, all journals, latest head.

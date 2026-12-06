@@ -1,5 +1,7 @@
 # PROPOSED, NOT RATIFIED: C5 registry ingress (#242), byte specification
 
+> **Status 2026-11-29 (#128).** The owner authorized the dormant implementation of the activation change (§16, §17). That change adds operations 8 and 9 as wire variants, the `R<A>` rule at block validity, the executor backstop, admission and producer refusals, the per-block cap, the P(h)/R(h) fold from A, the freeze and its recovery rollback. It stays dormant: a genesis that sets the registry gate, T_min, W or the test-only limit override is refused (`GenesisError::RegistryIngressNotAllocated`), so on every chain both operations are refused at every height and the root is the base root. The §16 §1.4 load rules are implemented as `ChainParams::check_registry_gate_load_rules`, which the activation change will apply in place of that refusal. **Provisional:** 4,096 records, 8 operations per block, the schema allocation (field ids 0x0609/0x060a, constants 0x2900–0x2904), and the gate and domain names. Statements below that operations 8 and 9 are "not on the wire" or "refused at decode" describe #348 as merged, before this change.
+
 **This is a proposal for byte review. It is not a byte ratification, and nothing in it is frozen.** The owner decided Q3, Q8/Q18, Q9 and Q17 on 2026-10-22. On 2026-10-23 the owner decided four more points, and replaced the handshake binding with the activation proposal in §16 (§14):
 - strict verification for operations 8 and 9;
 - the parameter structure;

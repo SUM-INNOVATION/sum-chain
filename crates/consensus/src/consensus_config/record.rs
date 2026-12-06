@@ -546,6 +546,10 @@ pub fn acknowledge_with(
     expected_new: Hash,
     policy: &SchemaPolicy,
 ) -> Result<Acknowledged, ConfigError> {
+    // C5 registry freeze (dormant): while the freeze row exists, no acknowledgement
+    // can change a frozen value.
+    sumchain_state::registry_ingress::check_registry_freeze_in_db(db, &genesis.params)
+        .map_err(ConfigError::Refused)?;
     let record = read_record_with(db, policy)?.ok_or_else(|| {
         ConfigError::Refused(
             "this database has no consensus configuration baseline, so there is nothing \

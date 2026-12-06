@@ -1,9 +1,11 @@
-//! C5 registry ingress (#242, PROPOSED) keeps operations 8 and 9 off the wire.
+//! C5 registry ingress (#128, dormant): operations 8 and 9 are on the wire.
 //! Block sync decodes `SyncResponse::Blocks` with its own bincode call
 //! (`SyncCodec::read_response`), not `Block::from_bytes`, so it is checked
 //! here on its own: a synced block holding a governance transaction that
-//! names operation 8 or 9 fails to decode, exactly as before the proposal,
-//! and the same block naming operation 7 decodes.
+//! names operation 8 or 9 decodes, naming that operation, like the same
+//! block naming operation 7; an index past 9 still fails to decode. Below the
+//! registry gate A (unset on every chain) such a block is refused at import,
+//! not here (`crates/node/tests/c5_registry_activation_sync.rs`).
 
 use futures::io::Cursor;
 use libp2p_request_response::Codec;
@@ -69,7 +71,7 @@ async fn read(message: &[u8]) -> std::io::Result<SyncResponse> {
 }
 
 #[tokio::test]
-async fn a_synced_block_naming_operation_8_or_9_does_not_decode() {
+async fn a_synced_block_naming_operation_8_or_9_decodes_and_10_does_not() {
     // Control: operation 7 decodes through the codec and through bincode.
     let control = with_op(7);
     assert!(bincode::deserialize::<SyncResponse>(&control).is_ok());
@@ -78,8 +80,29 @@ async fn a_synced_block_naming_operation_8_or_9_does_not_decode() {
         other => panic!("decoded as {other:?}"),
     }
 
-    for op in [8u32, 9] {
-        let expected = format!("invalid value: integer `{op}`, expected variant index 0 <= i < 8");
+    for (op, operation) in [
+        (8u32, GovernanceOperation::RegistryRegister),
+        (9, GovernanceOperation::RegistryDisable),
+    ] {
+        let bytes = with_op(op);
+        assert!(bincode::deserialize::<SyncResponse>(&bytes).is_ok(), "bincode, op {op}");
+        match read(&bytes).await.unwrap() {
+            SyncResponse::Blocks(blocks) => match &blocks[0].transactions[0].inner {
+                sumchain_primitives::transaction::TxInner::V2(v2) => match &v2.payload {
+                    TxPayload::Governance(gov) => {
+                        assert_eq!(gov.operation, operation, "codec, op {op}");
+                        assert_eq!(gov.data, DATA.to_vec(), "codec, op {op}");
+                    }
+                    other => panic!("op {op}: decoded as {other:?}"),
+                },
+                other => panic!("op {op}: decoded as {other:?}"),
+            },
+            other => panic!("op {op}: decoded as {other:?}"),
+        }
+    }
+
+    for op in [10u32, 11] {
+        let expected = format!("invalid value: integer `{op}`, expected variant index 0 <= i < 10");
         let bytes = with_op(op);
         let err = bincode::deserialize::<SyncResponse>(&bytes).unwrap_err();
         assert_eq!(err.to_string(), expected, "bincode, op {op}");

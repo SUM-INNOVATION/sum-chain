@@ -41,6 +41,10 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.10"
+# C5 registry ingress (dormant): the sync codec test.
+futures = { workspace = true }
+libp2p-request-response = { workspace = true }
+libp2p-swarm = { workspace = true }
 # Crash barriers inside the chain switch, for the real-process crash tests
 # (`tests/unit/crash_recovery_tests.rs`). Test builds only.
 sumchain-consensus = { path = "../consensus", features = ["failpoints"] }
