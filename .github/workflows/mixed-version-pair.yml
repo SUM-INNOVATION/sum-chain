@@ -1,0 +1,148 @@
+name: mixed-version-pair
+
+# READ-ONLY check of two PUBLISHED native releases running together, before a rolling upgrade from one to the other.
+# For each architecture, on a GitHub-hosted runner of that architecture:
+#   - download both releases and verify them and their attestations BEFORE running anything (native-release.py
+#     verify, verify-attestation.sh --file on every asset, then on each extracted node binary), and check each
+#     binary's hash against its release record;
+#   - run tools/interop/mixed-pair.sh: OLD and NEW validators plus a follower on loopback, with fresh throwaway keys
+#     and a fresh test chain (id 1337) built from genesis/mainnet_genesis.json's parameters with every gate at 0. It
+#     checks handshakes and block exchange both ways, identical hashes and state roots, equal activation, protocol and
+#     handshake digests, schema and consensus-configuration commitment, a restart of the NEW validator, one rolling step
+#     of the follower, a rollback of NEW to OLD on the database NEW wrote, and an OLD-only control.
+# It creates, edits or deletes nothing on GitHub and contacts no production host. Evidence: the job summary and the
+# mixed-pair-<arch> artifact (the timeline and the three node logs only).
+#
+# Runs on demand for any two published commits, and on pull requests that change this file or tools/interop/
+# (for the defaults below: the deployed release and the next one).
+
+on:
+  workflow_dispatch:
+    inputs:
+      old_commit:
+        description: 'Full 40-hex commit of the deployed release (release-<commit>)'
+        required: true
+        type: string
+      new_commit:
+        description: 'Full 40-hex commit of the next release (release-<commit>)'
+        required: true
+        type: string
+      old_x86_64_sha256:
+        description: 'Verified (W1) sha256 of the OLD release x86_64 sumchain binary'
+        required: true
+        type: string
+        default: 'eacb6be9c222ca8a8bca95872d59c89791eac3d7ef521eda47eb1ce072cf414c'
+      old_aarch64_sha256:
+        description: 'Verified (W1) sha256 of the OLD release aarch64 sumchain binary'
+        required: true
+        type: string
+        default: 'e7bc1a5f08cd602d1cff393159a380a934511c72cfe4ef40d69b5a5ae45eeeb5'
+      new_x86_64_sha256:
+        description: 'Verified (W1) sha256 of the NEW release x86_64 sumchain binary'
+        required: true
+        type: string
+        default: 'af60d3a7de30713a796f5b0b0b881c4d5643d36d94f1869a87a7ee05dfe756ff'
+      new_aarch64_sha256:
+        description: 'Verified (W1) sha256 of the NEW release aarch64 sumchain binary'
+        required: true
+        type: string
+        default: '1c10abc904c3178b9bbc3a6c974fc1c55ac7b18e0c890a720bcf699bc02b205c'
+  pull_request:
+    paths:
+      - '.github/workflows/mixed-version-pair.yml'
+      - 'tools/interop/**'
+
+permissions: {}
+
+# Defaults (pull requests): the deployed release and the next one, with the node-binary sha256 each W1 verified
+# (b532125b: 2026-11-23; 5c6b0605: 2026-12-06). The extracted binaries must equal these before anything runs.
+env:
+  DEFAULT_OLD: b532125b330fa9fbf1d20fe89ffbff57120c5aca
+  DEFAULT_NEW: 5c6b0605d297892bb5e2d6fd3917e693d23e25ef
+  DEFAULT_OLD_X86_64_SHA256: eacb6be9c222ca8a8bca95872d59c89791eac3d7ef521eda47eb1ce072cf414c
+  DEFAULT_OLD_AARCH64_SHA256: e7bc1a5f08cd602d1cff393159a380a934511c72cfe4ef40d69b5a5ae45eeeb5
+  DEFAULT_NEW_X86_64_SHA256: af60d3a7de30713a796f5b0b0b881c4d5643d36d94f1869a87a7ee05dfe756ff
+  DEFAULT_NEW_AARCH64_SHA256: 1c10abc904c3178b9bbc3a6c974fc1c55ac7b18e0c890a720bcf699bc02b205c
+
+jobs:
+  pair:
+    name: mixed pair ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      attestations: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ARCH: ${{ matrix.arch }}
+      INPUT_OLD: ${{ inputs.old_commit }}
+      INPUT_NEW: ${{ inputs.new_commit }}
+      INPUT_OLD_X86_64_SHA256: ${{ inputs.old_x86_64_sha256 }}
+      INPUT_OLD_AARCH64_SHA256: ${{ inputs.old_aarch64_sha256 }}
+      INPUT_NEW_X86_64_SHA256: ${{ inputs.new_x86_64_sha256 }}
+      INPUT_NEW_AARCH64_SHA256: ${{ inputs.new_aarch64_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download and verify both releases, and check each binary against its W1 pin, before running anything
+        run: |
+          set -euo pipefail
+          OLD=${INPUT_OLD:-$DEFAULT_OLD}; NEW=${INPUT_NEW:-$DEFAULT_NEW}
+          case $ARCH in
+            x86_64)  PIN_OLD=${INPUT_OLD_X86_64_SHA256:-$DEFAULT_OLD_X86_64_SHA256}; PIN_NEW=${INPUT_NEW_X86_64_SHA256:-$DEFAULT_NEW_X86_64_SHA256} ;;
+            aarch64) PIN_OLD=${INPUT_OLD_AARCH64_SHA256:-$DEFAULT_OLD_AARCH64_SHA256}; PIN_NEW=${INPUT_NEW_AARCH64_SHA256:-$DEFAULT_NEW_AARCH64_SHA256} ;;
+            *) echo "::error::unknown arch '$ARCH'"; exit 1 ;;
+          esac
+          for x in "$PIN_OLD" "$PIN_NEW"; do [[ $x =~ ^[0-9a-f]{64}$ ]] || { echo "::error::a binary pin is not a full 64-hex sha256: '$x'"; exit 1; }; done
+          for c in "$OLD" "$NEW"; do [[ $c =~ ^[0-9a-f]{40}$ ]] || { echo "::error::commit must be a full 40-hex sha: '$c'"; exit 1; }; done
+          [[ $OLD != "$NEW" ]] || { echo "::error::the two commits are the same"; exit 1; }
+          [[ $(uname -m) == "$ARCH" ]] || { echo "::error::runner is $(uname -m), expected $ARCH"; exit 1; }
+          for c in "$OLD" "$NEW"; do
+            d="$RUNNER_TEMP/release-$c"
+            gh release download "release-$c" -R "$GITHUB_REPOSITORY" -D "$d"
+            python3 tools/release/native-release.py verify "$d" --commit "$c"
+            for f in "$d"/*; do bash tools/release/verify-attestation.sh --file "$f" "$c"; done
+            mkdir -p "$d/x"; tar -xzf "$d/sumchain-$c-$ARCH-unknown-linux-gnu.tar.gz" -C "$d/x"
+            bin=$(find "$d/x" -type f -name sumchain)
+            bash tools/release/verify-attestation.sh --file "$bin" "$c"
+            want=$(sed -n "s/^${ARCH}_binary_sha256: *//p" "$d/release-record.txt")
+            got=$(sha256sum "$bin" | cut -d' ' -f1)
+            [[ -n $want && $got == "$want" ]] || { echo "::error::release-$c $ARCH binary $got is not the recorded $want"; exit 1; }
+            if [[ $c == "$OLD" ]]; then pin=$PIN_OLD; else pin=$PIN_NEW; fi
+            [[ $got == "$pin" ]] || { echo "::error::release-$c $ARCH binary $got is not its W1 pin $pin"; exit 1; }
+            echo "release-$c $ARCH binary = its W1 pin $pin"
+            [[ $("$bin" --version) == "sumchain $c" ]] || { echo "::error::release-$c --version: $("$bin" --version)"; exit 1; }
+            echo "release-$c $ARCH: $got ($("$bin" --version))"
+            echo "BIN_${c}=$bin" >> "$GITHUB_ENV"
+          done
+          { echo "OLD=$OLD"; echo "NEW=$NEW"; } >> "$GITHUB_ENV"
+
+      - name: Run OLD and NEW together (loopback, throwaway keys)
+        run: |
+          set -euo pipefail
+          old_bin_var="BIN_${OLD}"; new_bin_var="BIN_${NEW}"
+          bash tools/interop/mixed-pair.sh --old "${!old_bin_var}" --new "${!new_bin_var}" \
+            --old-commit "$OLD" --new-commit "$NEW" --template genesis/mainnet_genesis.json \
+            --out "$RUNNER_TEMP/mixed-pair"
+
+      # The timeline and the three node logs ONLY: no database, key, configuration, genesis or binary.
+      - name: Keep the evidence (timeline and node logs)
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mixed-pair-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/mixed-pair/run/timeline.txt
+            ${{ runner.temp }}/mixed-pair/run/v0/node.log
+            ${{ runner.temp }}/mixed-pair/run/v1/node.log
+            ${{ runner.temp }}/mixed-pair/run/f2/node.log
+          retention-days: 30
+          if-no-files-found: warn
