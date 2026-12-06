@@ -88,8 +88,11 @@ jobs:
       INPUT_NEW_X86_64_SHA256: ${{ inputs.new_x86_64_sha256 }}
       INPUT_NEW_AARCH64_SHA256: ${{ inputs.new_aarch64_sha256 }}
     steps:
+      # Full history: native-release.py verify reads each release's own tools/release/native.Dockerfile with
+      # `git show <commit>:...`, so both release commits must be in the clone (a shallow PR checkout has neither).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Download and verify both releases, and check each binary against its W1 pin, before running anything
