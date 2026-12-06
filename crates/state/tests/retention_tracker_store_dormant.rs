@@ -145,6 +145,8 @@ fn the_seam_writes_only_through_the_execution_view() {
         "stop_tracking",
         "update_state",
         "store_cursor",
+        "bump_archive_generation",
+        "apply_recompute",
     ];
     for name in writers {
         let sig = production
