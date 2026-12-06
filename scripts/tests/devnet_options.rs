@@ -103,6 +103,26 @@ fn an_unknown_or_repeated_gate_is_refused() {
     assert!(apply_gate_overrides(&mut params, &gates(&["v2", "v2=3"])).is_err());
 }
 
+/// C5 (#128): the registry gate is unallocated and dormant. The devnet
+/// `--enable` path cannot set it: an unset field is not serialized, so it is
+/// not an activation-gate name here. A genesis that carried it would also be
+/// refused by `Genesis::validate`, which every devnet genesis goes through.
+#[test]
+fn the_unallocated_registry_gate_cannot_be_enabled() {
+    assert!(!activation_gate_fields().contains(&"registry_enabled_from_height".to_string()));
+    let mut params = ChainParams::with_v2_enabled();
+    for name in ["registry", "registry_enabled_from_height", "registry=5"] {
+        let err = apply_gate_overrides(&mut params, &gates(&[name]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("`registry` is not an activation gate of ChainParams"),
+            "{name}: {err}"
+        );
+    }
+    assert_eq!(params.registry_enabled_from_height, None);
+}
+
 #[test]
 fn every_issue_311_gate_is_an_activation_gate() {
     let fields = activation_gate_fields();
