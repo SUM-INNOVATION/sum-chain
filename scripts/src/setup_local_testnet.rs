@@ -452,6 +452,11 @@ fn run_local(output_dir: Option<PathBuf>, opts: &DevnetOptions) -> Result<()> {
             contract_metering_enabled_from_height: None,
             max_block_contract_gas: None,
             max_contract_deploy_gas: None,
+            // C5 registry ingress (#128): dormant, refused if set.
+            registry_enabled_from_height: None,
+            registry_min_timelock_blocks: None,
+            registry_max_approval_window: None,
+            registry_test_limits: None,
             beacon_params: None, // issue #127: beacon parameter surface absent by default
             beacon_schedule: None, // issue #127: beacon height->epoch schedule absent by default
             compute_pool_params: None, // issue #215: compute-pool parameter surface absent by default

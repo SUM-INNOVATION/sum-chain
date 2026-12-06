@@ -875,20 +875,24 @@ fn vectors_are_reproduced_and_execute() {
     assert!(field("register.k1.prospective_governance_tx_data").starts_with("08000000"));
     assert!(field("disable.k1.prospective_governance_tx_data").starts_with("09000000"));
     assert!(field("register.k3.prospective_tx_payload").starts_with("1700000008000000"));
-    // Prospective only: on this binary every such envelope is refused at
-    // decode, exactly as an unknown operation always was.
-    for op in ["register", "disable"] {
+    // Operations 8 and 9 are wire variants (#128, dormant): every such
+    // envelope decodes to the governance payload naming its operation. Below
+    // the registry gate A, unset on every chain, the block carrying it is
+    // refused at validity (`crates/consensus/tests/c5_registry_activation.rs`).
+    for (op, operation) in [
+        ("register", sumchain_primitives::governance::GovernanceOperation::RegistryRegister),
+        ("disable", sumchain_primitives::governance::GovernanceOperation::RegistryDisable),
+    ] {
         for k in ["k1", "k3"] {
             let hexed = field(&format!("{op}.{k}.prospective_tx_payload"));
             let bytes: Vec<u8> = (0..hexed.len())
                 .step_by(2)
                 .map(|i| u8::from_str_radix(&hexed[i..i + 2], 16).unwrap())
                 .collect();
-            let err = bincode::deserialize::<TxPayload>(&bytes).unwrap_err();
-            assert!(
-                err.to_string().contains("expected variant index 0 <= i < 8"),
-                "{op}.{k}: {err}"
-            );
+            match bincode::deserialize::<TxPayload>(&bytes).unwrap() {
+                TxPayload::Governance(gov) => assert_eq!(gov.operation, operation, "{op}.{k}"),
+                other => panic!("{op}.{k}: decoded as {other:?}"),
+            }
         }
     }
     assert_eq!(field("register.k1.data").len(), 2 * (173 + 96));
@@ -2070,15 +2074,19 @@ fn no_consensus_path_reads_a_tooling_default() {
 /// proof consumer (#128), so nothing in production may reach one yet. Every
 /// reference to these names (a call, an import, a path) in any workspace
 /// member's non-test source is counted. Each occurs only at its definition,
-/// plus `check_commit`'s import and single call inside `v_check_commit`. A new
-/// reference anywhere fails this test.
+/// plus `check_commit`'s import and single call inside `v_check_commit`, and
+/// the registry entry's one dispatch from the block executor (the C5
+/// activation change, #128, dormant: reached only from the registry gate A,
+/// which a genesis document cannot set). A new reference anywhere fails this
+/// test.
 #[test]
 fn no_production_code_calls_the_commit_check_or_the_registry_entry() {
-    let allowed: [(&str, &str, usize); 4] = [
+    let allowed: [(&str, &str, usize); 5] = [
         ("crates/sumchain-wire/src/registry_ingress.rs", "check_commit", 1),
         ("crates/state/src/registry_ingress.rs", "v_check_commit", 1),
         ("crates/state/src/registry_ingress.rs", "check_commit", 2),
         ("crates/state/src/governance_executor.rs", "execute_registry_ingress", 1),
+        ("crates/state/src/executor.rs", "execute_registry_ingress", 1),
     ];
     for (file, code) in production_code() {
         for name in ["check_commit", "v_check_commit", "execute_registry_ingress"] {

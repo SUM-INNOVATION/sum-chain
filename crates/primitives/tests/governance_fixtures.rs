@@ -81,19 +81,22 @@ fn governance_txdata_bincode_round_trip() {
     assert_eq!(GovernanceOperation::from_u8(2), Some(GovernanceOperation::CastVote));
 }
 
-/// C5 registry ingress (#242, PROPOSED) is dormant and UNWIRED: operations 8
-/// and 9 are not `GovernanceOperation` variants. A governance transaction
-/// naming either is refused at decode with the same error an unknown operation
-/// always produced (an enum of exactly eight variants), and a block holding
-/// one is rejected whole, exactly as on the base this proposal started from.
-/// Adding the variants is the separately authorized activation change.
+/// C5 registry ingress (#128, dormant implementation authorized 2026-11-29):
+/// operations 8 (`RegistryRegister`) and 9 (`RegistryDisable`) are
+/// `GovernanceOperation` variants at those ordinals, so a governance
+/// transaction naming either decodes, alone and in a block. Below the registry
+/// gate A, which is unset on every chain, the block is refused at validity,
+/// not at decode (`crates/consensus/tests/c5_registry_activation.rs`). An
+/// index past 9 is still the unknown-variant decode error.
 #[test]
-fn governance_operations_8_and_9_do_not_decode() {
+fn governance_operations_8_and_9_decode_and_10_does_not() {
     use sumchain_primitives::block::Block;
     use sumchain_primitives::{Hash, SignedTransaction, TransactionV2};
 
     assert_eq!(GovernanceOperation::from_u8(7), Some(GovernanceOperation::CastEquityVote));
-    for n in [8u8, 9, 10, 255] {
+    assert_eq!(GovernanceOperation::from_u8(8), Some(GovernanceOperation::RegistryRegister));
+    assert_eq!(GovernanceOperation::from_u8(9), Some(GovernanceOperation::RegistryDisable));
+    for n in [10u8, 11, 255] {
         assert_eq!(GovernanceOperation::from_u8(n), None);
     }
 
@@ -145,22 +148,34 @@ fn governance_operations_8_and_9_do_not_decode() {
         out
     };
 
-    for op in [8u32, 9] {
+    for (op, operation) in [
+        (8u32, GovernanceOperation::RegistryRegister),
+        (9, GovernanceOperation::RegistryDisable),
+    ] {
+        // The bare payload, the signed transaction and the block all decode,
+        // naming the operation, with every other byte unchanged.
+        let payload = bincode::deserialize::<TxPayload>(&with_op(&payload_bytes, op)).unwrap();
+        assert_eq!(
+            payload,
+            TxPayload::Governance(GovernanceTxData {
+                operation,
+                data: data.clone(),
+            }),
+            "payload, op {op}"
+        );
+        let decoded = SignedTransaction::from_bytes(&with_op(&tx_bytes, op)).unwrap();
+        assert_eq!(decoded.to_bytes(), with_op(&tx_bytes, op), "transaction, op {op}");
+        let decoded = Block::from_bytes(&with_op(&block_bytes, op)).unwrap();
+        assert_eq!(decoded.to_bytes(), with_op(&block_bytes, op), "block, op {op}");
+    }
+    // An index that was never assigned is still refused at decode.
+    for op in [10u32, 11] {
         let expected =
-            format!("invalid value: integer `{op}`, expected variant index 0 <= i < 8");
-        // The bare payload, the signed transaction and the block all refuse,
-        // each with the unknown-variant error.
-        let payload_err = bincode::deserialize::<TxPayload>(&with_op(&payload_bytes, op)).unwrap_err();
-        assert_eq!(payload_err.to_string(), expected, "payload, op {op}");
+            format!("invalid value: integer `{op}`, expected variant index 0 <= i < 10");
         let tx_err = SignedTransaction::from_bytes(&with_op(&tx_bytes, op)).unwrap_err();
         assert_eq!(tx_err.to_string(), expected, "transaction, op {op}");
         let block_err = Block::from_bytes(&with_op(&block_bytes, op)).unwrap_err();
         assert_eq!(block_err.to_string(), expected, "block, op {op}");
-        // The same class as an index that was never assigned.
-        assert_eq!(
-            SignedTransaction::from_bytes(&with_op(&tx_bytes, 10)).unwrap_err().to_string(),
-            "invalid value: integer `10`, expected variant index 0 <= i < 8"
-        );
         assert!(matches!(*tx_err, bincode::ErrorKind::Custom(_)));
         assert!(matches!(*block_err, bincode::ErrorKind::Custom(_)));
     }

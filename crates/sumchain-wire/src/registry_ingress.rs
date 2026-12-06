@@ -1,10 +1,12 @@
 //! C5 registry ingress (#242): the payloads of the proposed governance-v1
 //! operations 8 (register) and 9 (disable).
 //!
-//! UNWIRED: [`crate::governance::GovernanceOperation`] has no variant 8 or 9,
-//! so no transaction decodes to these payloads. Adding the two wire variants is
-//! the separately authorized activation change (a coordinated, same-window
-//! upgrade).
+//! DORMANT ON THE WIRE: [`crate::governance::GovernanceOperation`] has
+//! variants 8 (`RegistryRegister`) and 9 (`RegistryDisable`), so a transaction
+//! naming either decodes; below the registry gate A it is refused at block
+//! validity, and the gate is unset on every chain (a genesis that sets it is
+//! refused). Setting the gate is the activation (a coordinated, same-window
+//! upgrade) and needs its own authorization.
 //!
 //! PROPOSED, NOT RATIFIED. The mechanism, layouts, signing domains, threshold
 //! source and lifecycle rules are those of the C5 proposal (mechanism B). The
@@ -509,7 +511,7 @@ const _: () = assert!(REGISTRY_LIMITS.validate().is_ok());
 /// 36 (no values), 38 (governance only), 54 (both).
 ///
 /// Invalid limits are refused (a zero limit is never committed). The `limits`
-/// parameter exists for vectors and the local activation prototype only:
+/// parameter exists for vectors and the test-only limit override only:
 /// consensus code builds `P(h)` through
 /// `sumchain_state::registry_ingress::registry_params_digest_for`, which reads
 /// [`REGISTRY_LIMITS`] itself and accepts no limits. Hidden from the crate
@@ -544,8 +546,8 @@ pub fn registry_params_digest_preimage(
 }
 
 /// `P(h)` = BLAKE3 of [`registry_params_digest_preimage`]; invalid limits are
-/// refused. Same `limits` caveat as the preimage: vectors and the local
-/// prototype only; consensus code uses
+/// refused. Same `limits` caveat as the preimage: vectors and the test-only
+/// limit override only; consensus code uses
 /// `sumchain_state::registry_ingress::registry_params_digest_for`.
 #[doc(hidden)]
 pub fn registry_params_digest(

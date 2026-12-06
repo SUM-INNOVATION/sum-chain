@@ -260,6 +260,14 @@ pub fn execute(
             Err(()) => return Ok(result(tx_hash, TxStatus::Failed(302), 0)),
             Ok(req) => validate_equity_vote(view, gp, from, chain_id, block_height, &req),
         },
+        // C5 registry ingress (dormant): the block executor dispatches 8 and 9 to
+        // `execute_registry_ingress` behind the registry gate; reaching here
+        // is a wiring error, refused as an execution error (fail-closed).
+        GovernanceOperation::RegistryRegister | GovernanceOperation::RegistryDisable => {
+            return Err(crate::StateError::BlockValidation(
+                "registry operations are dispatched by the block executor, never here".into(),
+            ));
+        }
     };
 
     // A storage failure during validation fails execution: no receipt, no fee,

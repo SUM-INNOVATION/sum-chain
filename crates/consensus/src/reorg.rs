@@ -565,6 +565,18 @@ pub fn apply_branch(
             // Unreachable on this path: `accept_imported` never produces it.
             Acceptance::Produced => {}
         }
+        // C5 registry freeze (dormant): bind at the first publish at or above A.
+        let accepted = match sumchain_state::registry_ingress::freeze_row_for_publish(
+            db,
+            executor.chain_params(),
+            block.height(),
+        )? {
+            Some(row) => accepted.with_publication_meta(
+                sumchain_state::registry_ingress::REGISTRY_FREEZE_META_KEY,
+                &row,
+            ),
+            None => accepted,
+        };
         accepted.publish()?;
         // After the commit, never before: the accumulator the next block chains
         // from must be one that is durably published.
@@ -751,9 +763,74 @@ pub fn execute_rollback(
     journal: &dyn BranchJournal,
     missing: MissingJournalPolicy,
 ) -> Result<UnwindReport> {
+    execute_rollback_meta(db, state, plan, journal, missing, &[], &[])
+}
+
+/// C5 registry freeze (dormant, README §17): the stopped-node recovery rollback,
+/// `sumchain rollback --to T --release-registry-freeze` (provisional). Refused,
+/// changing nothing, without a freeze row, or with `T` at or above the row's
+/// `first_height` (an unreadable row: `T` must be below `gate_a`). Otherwise the
+/// ordinary rollback to `T` and the row's deletion are ONE batch.
+pub fn registry_freeze_recovery_rollback(
+    db: &Database,
+    state: &StateManager,
+    plan: &RollbackPlan,
+    journal: &dyn BranchJournal,
+    missing: MissingJournalPolicy,
+    gate_a: BlockHeight,
+) -> Result<UnwindReport> {
+    use sumchain_state::registry_ingress::{freeze_first_height, REGISTRY_FREEZE_META_KEY};
+    let target = plan.target.height();
+    let Some(row) = db.get(sumchain_storage::cf::META, REGISTRY_FREEZE_META_KEY)? else {
+        return Err(ConsensusError::InvalidBlock(
+            "no registry freeze record: --release-registry-freeze refused; use the ordinary rollback"
+                .into(),
+        ));
+    };
+    let limit = freeze_first_height(&row).unwrap_or(gate_a);
+    if target >= limit {
+        return Err(ConsensusError::InvalidBlock(format!(
+            "--release-registry-freeze needs a target below the freeze record's first height \
+             {limit}; {target} is not"
+        )));
+    }
+    let pinned = if freeze_first_height(&row).is_some() {
+        u64::from_le_bytes(row[7..15].try_into().unwrap())
+    } else {
+        gate_a
+    };
+    let pin = sumchain_state::registry_ingress::registry_gate_pin(pinned);
+    execute_rollback_meta(
+        db,
+        state,
+        plan,
+        journal,
+        missing,
+        &[REGISTRY_FREEZE_META_KEY],
+        &[(sumchain_state::registry_ingress::REGISTRY_GATE_PIN_META_KEY, &pin)],
+    )
+}
+
+/// C5 registry freeze (dormant): [`execute_rollback`], also deleting `meta_deletes`
+/// and writing `meta_puts` in `cf::META`, in the SAME batch.
+pub fn execute_rollback_meta(
+    db: &Database,
+    state: &StateManager,
+    plan: &RollbackPlan,
+    journal: &dyn BranchJournal,
+    missing: MissingJournalPolicy,
+    meta_deletes: &[&[u8]],
+    meta_puts: &[(&[u8], &[u8])],
+) -> Result<UnwindReport> {
     refuse_rollback_across_certified(db, plan)?;
     let block_store = BlockStore::new(db);
     let mut batch = db.batch();
+    for key in meta_deletes {
+        batch.delete(sumchain_storage::cf::META, key)?;
+    }
+    for (key, value) in meta_puts {
+        batch.put(sumchain_storage::cf::META, key, value)?;
+    }
     let report = stage_branch_unwind(db, &mut batch, &plan.abandoned, journal, missing)
         .map_err(|e| ConsensusError::InvalidBlock(format!("rollback unwind refused: {e}")))?;
     for abandoned in &plan.abandoned {

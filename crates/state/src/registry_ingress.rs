@@ -1,15 +1,23 @@
 //! C5 registry ingress (#242): validation and state for the proposed
 //! governance-v1 operations 8 (register) and 9 (disable).
 //!
-//! PROPOSED, NOT RATIFIED, DORMANT, UNWIRED. Nothing on the wire reaches this
-//! module: `GovernanceOperation` has no variant 8 or 9, so a transaction
-//! naming either is refused at decode exactly as before this module existed.
-//! Only `governance_executor::execute_registry_ingress`, called directly by
-//! tests, runs it. That entry applies the governance-v1 gate and
-//! `ChainParams::governance`, then refuses (`302`, no fee, no nonce) unless
-//! every named parameter and the genesis block hash are present. Adding the
-//! wire variants, supplying [`REGISTRY_INGRESS_PARAMS`] with ratified values
-//! and the genesis hash, is the separately authorized activation change.
+//! PROPOSED, NOT RATIFIED, DORMANT. The owner authorized the dormant
+//! implementation of the activation change (#128, 2026-11-29); its values
+//! (4,096 records, 8 operations per block) and its schema allocation are
+//! PROVISIONAL.
+//!
+//! `GovernanceOperation` has variants 8 and 9, so a transaction naming either
+//! decodes; below the registry gate A it is refused at block validity
+//! ([`check_block_registry_ops`]), by the executor backstop (an execution
+//! error, never a receipt), at admission and by the producer. The gate is
+//! unset on every chain: a genesis that sets it, T_min, W or the test-only
+//! limit override is refused (`GenesisError::RegistryIngressNotAllocated`),
+//! so on every live chain both operations are refused at every height and
+//! the state root is the base root. From A, both execute through
+//! `governance_executor::execute_registry_ingress`, which applies the
+//! governance-v1 gate and `ChainParams::governance` and refuses (`302`, no
+//! fee, no nonce) unless every named parameter and the genesis block hash are
+//! present, and the root folds `P(h)` and `R(h)`.
 //! Specification: `docs/proposals/c5-registry-ingress/README.md`.
 //!
 //! Approvals are checked strictly (`verify_validator_quorum_strict`,
@@ -120,11 +128,13 @@ const REGISTRY_ROW_ID_LEN: u64 = 32;
 pub const MAX_REGISTRY_OPS_PER_BLOCK: u64 = REGISTRY_LIMITS.max_ops_per_block as u64;
 
 /// `cf::META` key of the node-local freeze record (README §17 (a), PROPOSED;
-/// key name provisional). No code writes it while dormant.
+/// key name provisional). Written only from the registry gate A, which no
+/// genesis document can set (dormant).
 pub const REGISTRY_FREEZE_META_KEY: &[u8] = b"registry/freeze/v1";
 
 /// `cf::META` key of the node-local gate pin (README §17 (a), PROPOSED; key
-/// name provisional). No code writes it while dormant.
+/// name provisional). Written only by the freeze recovery rollback, which
+/// needs a freeze record, so only from the registry gate A (dormant).
 pub const REGISTRY_GATE_PIN_META_KEY: &[u8] = b"registry/freeze/gate/v1";
 
 /// Which proposed operation an internal call runs. Deliberately not a
@@ -457,4 +467,287 @@ mod tests {
         assert_eq!(unset, RegistryIngressParams::UNSET);
         assert!(ready(&RegistryIngressContext { params: &unset, genesis_block_hash: Some(&hash) }).is_none());
     }
+}
+
+// ── C5 registry ingress (dormant, #348 README §16): the R<A> rule and the folds ──
+
+/// Whether the registry gate A is open at `height` (`None`: closed at every
+/// height). Dormant: genesis refuses the gate if set.
+pub fn registry_gate_open(params: &sumchain_genesis::ChainParams, height: u64) -> bool {
+    matches!(params.registry_enabled_from_height, Some(a) if height >= a)
+}
+
+/// The registry operation a transaction carries, if any.
+pub fn registry_op_of(tx: &sumchain_primitives::SignedTransaction) -> Option<RegistryIngressOp> {
+    use sumchain_primitives::{governance::GovernanceOperation, transaction::TxInner, TxPayload};
+    let TxInner::V2(v2) = &tx.inner else {
+        return None;
+    };
+    let TxPayload::Governance(gov) = &v2.payload else {
+        return None;
+    };
+    match gov.operation {
+        GovernanceOperation::RegistryRegister => Some(RegistryIngressOp::Register),
+        GovernanceOperation::RegistryDisable => Some(RegistryIngressOp::Disable),
+        _ => None,
+    }
+}
+
+/// The limits the per-block cap and the `P(h)` fold read: the compiled
+/// [`REGISTRY_LIMITS`], or the test-only override (refused in a genesis)
+/// modelling a binary built with other values. Since #348 made the source structural, the
+/// size bound in register reads [`REGISTRY_LIMITS`] directly (the context
+/// carries no limits), so the override reaches the cap and `P(h)` only.
+pub fn registry_limits(params: &sumchain_genesis::ChainParams) -> sumchain_wire::registry_ingress::RegistryLimits {
+    match params.registry_test_limits {
+        Some((max_records, max_ops_per_block)) => {
+            sumchain_wire::registry_ingress::RegistryLimits { max_records, max_ops_per_block }
+        }
+        None => REGISTRY_LIMITS,
+    }
+}
+
+// The per-block cap: the node's `max_ops_per_block`, by default #348's
+// `MAX_REGISTRY_OPS_PER_BLOCK` (value PROVISIONAL), enforced here (dormant).
+fn registry_ops_cap(params: &sumchain_genesis::ChainParams) -> usize {
+    usize::from(registry_limits(params).max_ops_per_block)
+}
+
+/// `R<A>`, then the per-block cap: a block at `height < A` carrying a
+/// governance operation 8 or 9 is invalid, and so is a block at `height ≥ A`
+/// carrying more than [`MAX_REGISTRY_OPS_PER_BLOCK`]. Authoritative; checked
+/// in `validate_block`, before execution.
+pub fn check_block_registry_ops(
+    params: &sumchain_genesis::ChainParams,
+    height: u64,
+    txs: &[sumchain_primitives::SignedTransaction],
+) -> std::result::Result<(), String> {
+    if !registry_gate_open(params, height) {
+        return match txs.iter().position(|t| registry_op_of(t).is_some()) {
+            Some(i) => Err(format!(
+                "registry operation below its activation height: transaction {i} at height {height}"
+            )),
+            None => Ok(()),
+        };
+    }
+    check_block_registry_cap(params, height, txs)
+}
+
+/// The per-block cap alone. Also the executor backstop, before any
+/// transaction of the block runs.
+pub fn check_block_registry_cap(
+    params: &sumchain_genesis::ChainParams,
+    height: u64,
+    txs: &[sumchain_primitives::SignedTransaction],
+) -> std::result::Result<(), String> {
+    if !registry_gate_open(params, height) {
+        return Ok(());
+    }
+    let n = txs.iter().filter(|t| registry_op_of(t).is_some()).count();
+    if n > registry_ops_cap(params) {
+        return Err(format!(
+            "registry operations above the per-block cap at height {height}: {n}, at most {}",
+            registry_ops_cap(params)
+        ));
+    }
+    Ok(())
+}
+
+/// The producer's selection for a block at `height`. Below A every registry
+/// operation is skipped; from A at most [`MAX_REGISTRY_OPS_PER_BLOCK`] are
+/// kept, in selection order. A skipped operation takes its sender's later
+/// transactions with it (nonce order); everything skipped stays in the pool.
+pub fn select_registry_ops_for_block(
+    params: &sumchain_genesis::ChainParams,
+    height: u64,
+    txs: Vec<sumchain_primitives::SignedTransaction>,
+) -> Vec<sumchain_primitives::SignedTransaction> {
+    let allowed = if registry_gate_open(params, height) {
+        registry_ops_cap(params)
+    } else {
+        0
+    };
+    let mut kept = 0usize;
+    let mut skipped = std::collections::HashSet::new();
+    let mut selected = Vec::with_capacity(txs.len());
+    for tx in txs {
+        let sender = tx.sender();
+        if skipped.contains(&sender) {
+            continue;
+        }
+        if registry_op_of(&tx).is_some() {
+            if kept == allowed {
+                skipped.insert(sender);
+                continue;
+            }
+            kept += 1;
+        }
+        selected.push(tx);
+    }
+    selected
+}
+
+/// The registry's named parameters from the chain parameters (refused if set in a genesis).
+pub fn chain_registry_params(params: &sumchain_genesis::ChainParams) -> RegistryIngressParams {
+    RegistryIngressParams {
+        registry_min_timelock_blocks: params.registry_min_timelock_blocks,
+        registry_max_approval_window: params.registry_max_approval_window,
+    }
+}
+
+/// Registry-parameters and registry-state domains: #348's
+/// (`sumchain_wire::registry_ingress`), so the fold hashes the same bytes.
+pub use sumchain_wire::registry_ingress::{
+    REGISTRY_PARAMS_DIGEST_DOMAIN as D_REGISTRY_PARAMS, REGISTRY_STATE_DIGEST_DOMAIN as D_REGISTRY_STATE,
+};
+
+/// `P(h)`: the registry parameters effective at `h` (no change list in this
+/// activation change, so the base values), through #348's `registry_params_digest_for`.
+/// With the test-only override, #348's wire builder (the one place a limits
+/// argument exists) takes the overridden limits; every other input is the same.
+pub fn registry_params_digest(
+    params: &sumchain_genesis::ChainParams,
+    genesis_block_hash: Option<&[u8; 32]>,
+) -> sumchain_primitives::Hash {
+    let registry = chain_registry_params(params);
+    let ctx = RegistryIngressContext { params: &registry, genesis_block_hash };
+    match params.registry_test_limits {
+        None => registry_params_digest_for(params, &ctx),
+        Some(_) => {
+            let threshold = params.governance.as_ref().map(|g| g.validator_authority_threshold_bps);
+            let values = ready(&ctx).map(|r| (r.values.min_timelock_blocks, r.values.max_approval_window));
+            sumchain_wire::registry_ingress::registry_params_digest(&registry_limits(params), threshold, values)
+                .expect("test-only limits are valid")
+        }
+    }
+}
+
+// `R(h)` is #348's `v_registry_state_digest` above; the root folds it from A.
+
+// ── C5 registry freeze (#348 README §17 (a), dormant): the freeze record and its comparison ───
+//
+// The bytes are #348's codecs (`RegistryFreezeRecordV1`, `RegistryGatePinV1`)
+// and META keys (`REGISTRY_FREEZE_META_KEY`, `REGISTRY_GATE_PIN_META_KEY`).
+
+/// Length of the freeze record: #348's `REGISTRY_FREEZE_RECORD_LEN`.
+pub use sumchain_wire::registry_ingress::REGISTRY_FREEZE_RECORD_LEN;
+
+/// The freeze record for `params`, written at the first publish at a height
+/// ≥ A (`first_height`; README §17 (a)). `None` if any frozen value is unset.
+pub fn registry_freeze_record(
+    params: &sumchain_genesis::ChainParams,
+    first_height: u64,
+) -> Option<Vec<u8>> {
+    Some(
+        sumchain_wire::registry_ingress::RegistryFreezeRecordV1 {
+            gate_a: params.registry_enabled_from_height?,
+            threshold_bps: params.governance.as_ref()?.validator_authority_threshold_bps,
+            t_min: params.registry_min_timelock_blocks?,
+            w: params.registry_max_approval_window?,
+            first_height,
+        }
+        .encode()
+        .to_vec(),
+    )
+}
+
+/// The startup comparison. `stored` is the freeze row. The row's presence,
+/// not the head, decides whether values are frozen: without it start
+/// continues at any head, and with it a plain rollback below A does not
+/// reopen them.
+pub fn check_registry_freeze(
+    params: &sumchain_genesis::ChainParams,
+    stored: Option<&[u8]>,
+) -> std::result::Result<(), String> {
+    let Some(raw) = stored else {
+        return Ok(());
+    };
+    let rec = sumchain_wire::registry_ingress::RegistryFreezeRecordV1::decode_exact(raw).map_err(|_| {
+        format!("the registry freeze record is unreadable ({} bytes); refusing to start", raw.len())
+    })?;
+    let mut diffs = Vec::new();
+    let mut cmp = |name: &str, frozen: u64, now: Option<u64>| {
+        if now != Some(frozen) {
+            diffs.push(format!("{name} frozen {frozen}, configured {now:?}"));
+        }
+    };
+    cmp("registry_enabled_from_height", rec.gate_a, params.registry_enabled_from_height);
+    cmp(
+        "validator_authority_threshold_bps",
+        rec.threshold_bps as u64,
+        params
+            .governance
+            .as_ref()
+            .map(|g| g.validator_authority_threshold_bps as u64),
+    );
+    cmp("registry_min_timelock_blocks", rec.t_min, params.registry_min_timelock_blocks);
+    cmp("registry_max_approval_window", rec.w, params.registry_max_approval_window);
+    if diffs.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "registry values are frozen at activation (first frozen block {}): {}; no \
+         acknowledgement can permit this; restore the previous genesis.json",
+        rec.first_height,
+        diffs.join("; ")
+    ))
+}
+
+/// The freeze row to stage in the publish batch of a block at `height`: the
+/// first block at or above A this database publishes, produced or imported
+/// (README §17). `None` below A or once the row exists.
+pub fn freeze_row_for_publish(
+    db: &sumchain_storage::Database,
+    params: &sumchain_genesis::ChainParams,
+    height: u64,
+) -> Result<Option<Vec<u8>>> {
+    if !registry_gate_open(params, height) {
+        return Ok(None);
+    }
+    if db.get(cf::META, REGISTRY_FREEZE_META_KEY)?.is_some() {
+        return Ok(None);
+    }
+    Ok(registry_freeze_record(params, height))
+}
+
+
+/// The 15-byte gate pin of `gate_a`: #348's `RegistryGatePinV1`.
+pub fn registry_gate_pin(gate_a: u64) -> Vec<u8> {
+    sumchain_wire::registry_ingress::RegistryGatePinV1 { gate_a }.encode().to_vec()
+}
+
+/// [`check_registry_freeze`] against the row in `db`, then the gate pin: a
+/// configured A other than the pinned one is refused at any head.
+pub fn check_registry_freeze_in_db(
+    db: &sumchain_storage::Database,
+    params: &sumchain_genesis::ChainParams,
+) -> std::result::Result<(), String> {
+    let row = db
+        .get(cf::META, REGISTRY_FREEZE_META_KEY)
+        .map_err(|e| format!("reading the registry freeze record: {e}"))?;
+    check_registry_freeze(params, row.as_deref())?;
+    let pin = db
+        .get(cf::META, REGISTRY_GATE_PIN_META_KEY)
+        .map_err(|e| format!("reading the registry gate pin: {e}"))?;
+    let Some(pin) = pin else {
+        return Ok(());
+    };
+    let pinned = sumchain_wire::registry_ingress::RegistryGatePinV1::decode_exact(&pin)
+        .map_err(|_| format!("the registry gate pin is unreadable ({} bytes); refusing to start", pin.len()))?
+        .gate_a;
+    if params.registry_enabled_from_height != Some(pinned) {
+        return Err(format!(
+            "the registry gate A is pinned at {pinned} by a recovery rollback; configured {:?}; \
+             only T_min, W and the governance threshold may change after it",
+            params.registry_enabled_from_height
+        ));
+    }
+    Ok(())
+}
+
+/// The `first_height` of a readable freeze row.
+pub fn freeze_first_height(raw: &[u8]) -> Option<u64> {
+    sumchain_wire::registry_ingress::RegistryFreezeRecordV1::decode_exact(raw)
+        .ok()
+        .map(|r| r.first_height)
 }

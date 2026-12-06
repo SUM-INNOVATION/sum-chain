@@ -1819,6 +1819,11 @@ pub(crate) fn compute(genesis: &Genesis, policy: &SchemaPolicy) -> Result<Vec<Fi
         max_block_contract_gas: _,
         // Schema 2 (draft), 0x0116 (param): `schema::SCHEMA_2_ADDED`.
         max_contract_deploy_gas: _,
+        // C5 registry ingress (#128, dormant): not projected; genesis refuses these if set.
+        registry_enabled_from_height: _,
+        registry_min_timelock_blocks: _,
+        registry_max_approval_window: _,
+        registry_test_limits: _,
     } = params;
 
     put(0x0100, Value::U64(*max_block_bytes));
