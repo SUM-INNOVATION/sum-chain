@@ -359,6 +359,11 @@ pub enum PoolError {
     #[error("retention tracker has no file epoch to index")]
     RetentionTrackerWithoutEpoch,
 
+    /// 129-C R-R2 (adopted 2026-11-29): a tracker never has `R_job = 0`,
+    /// which would make `coverage_ok` vacuously true.
+    #[error("retention tracker has R_job = 0")]
+    RetentionTrackerZeroReplication,
+
     /// The job's reverse-index entries would exceed the injected
     /// `max_reverse_index_entries`.
     #[error("reverse-index entries {entries} for the job would exceed cap {cap}")]
@@ -1526,6 +1531,8 @@ pub struct TrackerIndexRecord {
 /// (`sumchain_genesis::compute_pool_retention`, "Relation 4"), checked per
 /// tracker before the per-job cap:
 ///
+/// * `r_job >= 1` (129-C R-R2): `R_job = 0` would make `coverage_ok`
+///   vacuously true;
 /// * `r_job <= r_max`, and at most `r_max × chunk_count` archives per indexed
 ///   epoch: an archive counts for a file in an epoch only for chunks assigned
 ///   to it there, and `r_max` must bound the assignment replication factor;
@@ -1550,6 +1557,9 @@ impl ReverseIndexLimits {
         let out = |what, value: u128, bound: u128| {
             Err(PoolError::RetentionTrackerOutOfBounds { what, value, bound })
         };
+        if record.r_job == 0 {
+            return Err(PoolError::RetentionTrackerZeroReplication);
+        }
         if u64::from(record.r_job) > self.r_max {
             return out("r_job", record.r_job.into(), self.r_max.into());
         }

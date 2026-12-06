@@ -49,6 +49,7 @@ impl RetentionLayout for TestLayout {
             RowKind::JobMember => b"rt/j/",
             RowKind::JobEntries => b"rt/n/",
             RowKind::Cursor => b"rt/c",
+            RowKind::ArchiveGeneration => b"rt/g/",
         };
         (cf::STATE, tag.to_vec())
     }
@@ -1052,4 +1053,581 @@ fn r7_tracker_rows_beside_accounts_leave_the_account_digest_unchanged() {
     store::store_cursor(&mut view, &ns(), &RecomputeCursor::after(tk(1))).unwrap();
     let after = sumchain_state::account_root::v_account_state_digest(&view).unwrap();
     assert_eq!(before, after);
+}
+
+// ── Owner 2026-11-29: 129-A, C, D, E, F adopted (semantics only) ──────────
+//
+// Generation tracking (129-E), invalidation at the read (129-A R-H3, scope
+// (4)), and the bounded recompute (129-D R-S1, R-S2). Which epochs count
+// (129-B) stays pending: dependency sets and coverage are test inputs here.
+// No limit below is a proposal.
+
+use std::collections::BTreeMap;
+
+/// A test chain: publishes one block per step on top of the last.
+struct Chain {
+    d: Database,
+    _g: TempDir,
+    parent: Hash,
+    height: u64,
+}
+
+impl Chain {
+    fn new() -> Self {
+        let (d, g) = db();
+        Self {
+            d,
+            _g: g,
+            parent: Hash::hash(b"g"),
+            height: 0,
+        }
+    }
+
+    /// Publish the next block with `writes`; on refusal nothing advances.
+    fn step(&mut self, writes: Writes<'_>) -> Result<Block, String> {
+        let b = block(self.parent, self.height + 1, self.height + 1);
+        publish(&self.d, &b, writes)?;
+        self.parent = b.hash();
+        self.height += 1;
+        Ok(b)
+    }
+}
+
+/// A test stand-in for what 129-B will decide: each tracker's dependency set
+/// and whether it is covered at the recompute point.
+#[derive(Clone, Default)]
+struct Inputs {
+    deps: BTreeMap<TrackerKey, BTreeSet<Address>>,
+    covered: BTreeSet<TrackerKey>,
+}
+
+impl store::RecomputeInputs for Inputs {
+    fn dependencies(
+        &self,
+        key: &TrackerKey,
+        _record: &TrackerIndexRecord,
+    ) -> Result<BTreeSet<Address>, TrackerStoreError> {
+        Ok(self.deps.get(key).cloned().unwrap_or_default())
+    }
+
+    fn coverage_ok(
+        &self,
+        key: &TrackerKey,
+        _record: &TrackerIndexRecord,
+    ) -> Result<bool, TrackerStoreError> {
+        Ok(self.covered.contains(key))
+    }
+}
+
+fn set(archives: &[u8]) -> BTreeSet<Address> {
+    archives.iter().copied().map(addr).collect()
+}
+
+fn bump(archive: u8, gate: Option<u64>, height: u64) -> Writes<'static> {
+    Box::new(move |v| {
+        store::bump_archive_generation(v, &ns(), &addr(archive), gate, height).map(|_| ())
+    })
+}
+
+/// Start tracker `key` on archives `archives`, recording their generations
+/// `generations`, with `since`.
+fn start_with(key: u8, archives: &[u8], generations: &[u64], since: Option<u64>) -> Writes<'static> {
+    let rec = record(1, key, &[1], archives);
+    let deps: Vec<(Address, u64)> = archives
+        .iter()
+        .zip(generations)
+        .map(|(&a, &g)| (addr(a), g))
+        .collect();
+    let state = TrackerState::new(tk(key), 2, 4, deps, since, since).unwrap();
+    Box::new(move |v| store::start_tracking(v, &ns(), &state, &rec, &limits()))
+}
+
+fn generation_row(archive: u8, value: u64) -> Vec<u8> {
+    let mut out = b"SRGN".to_vec();
+    out.extend_from_slice(&store::VERSION.to_be_bytes());
+    out.extend_from_slice(addr(archive).as_bytes());
+    out.extend_from_slice(&value.to_be_bytes());
+    out
+}
+
+fn generation_key(archive: u8) -> Vec<u8> {
+    let mut key = b"rt/g/".to_vec();
+    key.extend_from_slice(addr(archive).as_bytes());
+    key
+}
+
+// ── R8: the per-archive generation (129-E) ─────────────────────────────────
+
+#[test]
+fn r8_absent_reads_zero_and_each_bump_writes_one_more() {
+    let mut c = Chain::new();
+    assert_eq!(store::archive_generation(&c.d, &ns(), &addr(1)).unwrap(), 0);
+    c.step(bump(1, Some(0), 1)).unwrap();
+    assert_eq!(store::archive_generation(&c.d, &ns(), &addr(1)).unwrap(), 1);
+    c.step(bump(1, Some(0), 2)).unwrap();
+    assert_eq!(store::archive_generation(&c.d, &ns(), &addr(1)).unwrap(), 2);
+    assert_eq!(store::archive_generation(&c.d, &ns(), &addr(2)).unwrap(), 0);
+}
+
+#[test]
+fn r8_below_the_pool_gate_nothing_is_written() {
+    for (gate, height) in [(None, 1), (None, u64::MAX), (Some(10), 9), (Some(u64::MAX), 1)] {
+        let mut c = Chain::new();
+        let before = whole_db(&c.d);
+        let result = std::cell::Cell::new(Some(0));
+        c.step(Box::new(|v| {
+            result.set(store::bump_archive_generation(v, &ns(), &addr(1), gate, height)?);
+            Ok(())
+        }))
+        .unwrap();
+        assert_eq!(result.get(), None, "{gate:?} at {height}: nothing bumped");
+        let after = whole_db(&c.d);
+        let retention: Vec<_> = after
+            .difference(&before)
+            .filter(|(family, key, _)| family == cf::STATE && key.starts_with(PREFIX))
+            .collect();
+        assert!(retention.is_empty(), "{gate:?} at {height}: {retention:?}");
+    }
+    // At the gate, one is written.
+    let mut c = Chain::new();
+    c.step(bump(1, Some(10), 10)).unwrap();
+    assert_eq!(rows(&c.d), vec![(generation_key(1), generation_row(1, 1))]);
+}
+
+#[test]
+fn r8_a_same_block_round_trip_bumps_twice() {
+    let mut c = Chain::new();
+    c.step(Box::new(|v| {
+        // Active -> Slashed, then Slashed -> Active, in one block.
+        assert_eq!(
+            store::bump_archive_generation(v, &ns(), &addr(1), Some(0), 1)?,
+            Some(1)
+        );
+        assert_eq!(
+            store::bump_archive_generation(v, &ns(), &addr(1), Some(0), 1)?,
+            Some(2)
+        );
+        Ok(())
+    }))
+    .unwrap();
+    assert_eq!(store::archive_generation(&c.d, &ns(), &addr(1)).unwrap(), 2);
+}
+
+#[test]
+fn r8_apply_a_undo_a_apply_b_equals_b_alone() {
+    let parent = Hash::hash(b"g");
+    let a = block(parent, 1, 1);
+    let b = block(parent, 1, 2);
+    let (alone, _g1) = db();
+    publish(&alone, &b, bump(2, Some(0), 1)).unwrap();
+
+    let (d, _g2) = db();
+    publish(
+        &d,
+        &a,
+        Box::new(|v| {
+            store::bump_archive_generation(v, &ns(), &addr(1), Some(0), 1)?;
+            store::bump_archive_generation(v, &ns(), &addr(1), Some(0), 1)?;
+            store::bump_archive_generation(v, &ns(), &addr(2), Some(0), 1)?;
+            Ok(())
+        }),
+    )
+    .unwrap();
+    undo(&d, &a);
+    assert!(rows(&d).is_empty(), "the undo restores no generation row");
+    publish(&d, &b, bump(2, Some(0), 1)).unwrap();
+    assert_eq!(rows(&d), rows(&alone));
+}
+
+#[test]
+fn r8_overflow_fails_the_step_and_stages_nothing() {
+    let mut c = Chain::new();
+    c.step(Box::new(|v| {
+        v.put(cf::STATE, &generation_key(1), &generation_row(1, u64::MAX))?;
+        Ok(())
+    }))
+    .unwrap();
+    let before = rows(&c.d);
+    let err = c.step(bump(1, Some(0), 2)).unwrap_err();
+    assert_eq!(
+        err,
+        format!(
+            "retention tracker store: {}",
+            PoolError::Overflow("archive status generation")
+        )
+    );
+    assert_eq!(rows(&c.d), before);
+}
+
+#[test]
+fn r8_malformed_generation_rows_are_refused_never_read_as_zero() {
+    let zero = generation_row(1, 0);
+    let other = generation_row(2, 5);
+    let mut magic = generation_row(1, 5);
+    magic[0] = b'X';
+    let truncated = generation_row(1, 5)[..10].to_vec();
+    let mut extended = generation_row(1, 5);
+    extended.push(0);
+    for (what, bytes, needle) in [
+        ("zero", zero, "of zero"),
+        ("another archive", other, "another key"),
+        ("magic", magic, "magic"),
+        ("truncated", truncated, "shorter"),
+        ("extended", extended, "where its counts require"),
+    ] {
+        let mut c = Chain::new();
+        c.step(Box::new(move |v| {
+            v.put(cf::STATE, &generation_key(1), &bytes)?;
+            Ok(())
+        }))
+        .unwrap();
+        let err = store::archive_generation(&c.d, &ns(), &addr(1))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ArchiveGeneration") && err.contains(needle), "{what}: {err}");
+        let before = rows(&c.d);
+        assert!(c.step(bump(1, Some(0), 2)).is_err(), "{what}: no overwrite");
+        assert_eq!(rows(&c.d), before, "{what}");
+    }
+}
+
+// ── R9: Dirty and RetentionSatisfied at the read (129-A R-H3) ──────────────
+
+#[test]
+fn r9_a_bump_makes_every_dependent_dirty_at_once_with_no_tracker_write() {
+    let mut c = Chain::new();
+    c.step(start_with(1, &[1, 2], &[0, 0], Some(1))).unwrap();
+    c.step(start_with(2, &[2, 3], &[0, 0], Some(1))).unwrap();
+    c.step(start_with(3, &[3], &[0], Some(1))).unwrap();
+    let deps = |k: u8| match k {
+        1 => set(&[1, 2]),
+        2 => set(&[2, 3]),
+        _ => set(&[3]),
+    };
+    for k in 1..=3 {
+        assert!(!store::tracker_dirty_at_read(&c.d, &ns(), &tk(k), &deps(k)).unwrap());
+    }
+    let trackers = |d: &Database| {
+        (1..=3)
+            .map(|k| store::tracker_state(d, &ns(), &tk(k), Presence::Required).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let before = trackers(&c.d);
+
+    // In the block that bumps archive 2, a read after the bump is Dirty.
+    c.step(Box::new(move |v| {
+        assert!(!store::tracker_dirty_at_read(&*v, &ns(), &tk(1), &set(&[1, 2]))?);
+        store::bump_archive_generation(v, &ns(), &addr(2), Some(0), 4)?;
+        assert!(store::tracker_dirty_at_read(&*v, &ns(), &tk(1), &set(&[1, 2]))?);
+        Ok(())
+    }))
+    .unwrap();
+    assert!(store::tracker_dirty_at_read(&c.d, &ns(), &tk(1), &deps(1)).unwrap());
+    assert!(store::tracker_dirty_at_read(&c.d, &ns(), &tk(2), &deps(2)).unwrap());
+    assert!(!store::tracker_dirty_at_read(&c.d, &ns(), &tk(3), &deps(3)).unwrap());
+    assert_eq!(trackers(&c.d), before, "no tracker row was written");
+}
+
+#[test]
+fn r9_a_changed_dependency_set_is_dirty() {
+    let mut c = Chain::new();
+    c.step(start_with(1, &[1, 2], &[0, 0], Some(1))).unwrap();
+    for deps in [set(&[1]), set(&[1, 2, 3]), set(&[2, 3]), set(&[])] {
+        assert!(
+            store::tracker_dirty_at_read(&c.d, &ns(), &tk(1), &deps).unwrap(),
+            "{deps:?}"
+        );
+    }
+    assert!(!store::tracker_dirty_at_read(&c.d, &ns(), &tk(1), &set(&[2, 1])).unwrap());
+}
+
+#[test]
+fn r9_retention_satisfied_needs_clean_since_and_the_interval() {
+    const OAB: u64 = 50;
+    let mut c = Chain::new();
+    c.step(start_with(1, &[1], &[0], Some(100))).unwrap();
+    c.step(start_with(2, &[1], &[0], None)).unwrap();
+    c.step(start_with(3, &[1], &[0], Some(u64::MAX - 10))).unwrap();
+    let sat = |d: &Database, k: u8, head: u64| {
+        store::retention_satisfied_at_read(d, &ns(), &tk(k), &set(&[1]), head, OAB).unwrap()
+    };
+    assert!(!sat(&c.d, 1, 149), "boundary - 1");
+    assert!(sat(&c.d, 1, 150), "boundary");
+    assert!(!sat(&c.d, 2, u64::MAX), "no since");
+    assert!(!sat(&c.d, 3, u64::MAX), "since + interval overflows");
+    // A stale since never settles: after the bump, not even far past it.
+    c.step(bump(1, Some(0), 4)).unwrap();
+    assert!(!sat(&c.d, 1, 150));
+    assert!(!sat(&c.d, 1, u64::MAX));
+}
+
+#[test]
+fn r9_reads_of_an_unknown_tracker_or_a_bad_row_are_errors() {
+    let mut c = Chain::new();
+    let unknown = store::retention_satisfied_at_read(&c.d, &ns(), &tk(9), &set(&[]), 1, 1)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        unknown,
+        "retention tracker store: a TrackerState row is required and none is stored"
+    );
+    c.step(start_with(1, &[1], &[0], Some(1))).unwrap();
+    c.step(Box::new(|v| {
+        v.put(cf::STATE, &generation_key(1), &generation_row(1, 0))?;
+        Ok(())
+    }))
+    .unwrap();
+    let err = store::tracker_dirty_at_read(&c.d, &ns(), &tk(1), &set(&[1]))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ArchiveGeneration"), "{err}");
+}
+
+// ── R10: the bounded recompute (129-D R-S1, R-S2) ──────────────────────────
+
+fn plan(c: &Chain, height: u64, bound: u64, inputs: &Inputs) -> store::RecomputePlan {
+    store::plan_recompute(&c.d, &ns(), height, bound, inputs).unwrap()
+}
+
+fn apply(plan: store::RecomputePlan) -> Writes<'static> {
+    Box::new(move |v| store::apply_recompute(v, &ns(), &plan))
+}
+
+fn selected(p: &store::RecomputePlan) -> Vec<TrackerKey> {
+    p.updates.iter().map(|s| s.key()).collect()
+}
+
+#[test]
+fn r10_a_recompute_sets_since_to_its_block_only_with_coverage() {
+    let mut c = Chain::new();
+    c.step(start_with(1, &[1], &[0], None)).unwrap();
+    c.step(start_with(2, &[1], &[0], None)).unwrap();
+    c.step(bump(1, Some(0), 3)).unwrap();
+    let mut inputs = Inputs::default();
+    inputs.deps.insert(tk(1), set(&[1, 2]));
+    inputs.deps.insert(tk(2), set(&[1]));
+    inputs.covered.insert(tk(1));
+
+    let p = plan(&c, 20, 10, &inputs);
+    assert_eq!(selected(&p), vec![tk(1), tk(2)]);
+    c.step(apply(p)).unwrap();
+    let one = store::tracker_state(&c.d, &ns(), &tk(1), Presence::Required)
+        .unwrap()
+        .unwrap();
+    assert_eq!(one.coverage_satisfied_since_height(), Some(20));
+    assert_eq!(one.last_computed_height(), Some(20));
+    assert_eq!(one.dependency_generations(), &[(addr(1), 1), (addr(2), 0)]);
+    let two = store::tracker_state(&c.d, &ns(), &tk(2), Presence::Required)
+        .unwrap()
+        .unwrap();
+    assert_eq!(two.coverage_satisfied_since_height(), None, "not covered");
+    assert_eq!(two.last_computed_height(), Some(20));
+    // Tracker 1 is now clean against the same inputs.
+    assert!(!store::tracker_dirty_at_read(&c.d, &ns(), &tk(1), &set(&[1, 2])).unwrap());
+}
+
+#[test]
+fn r10_a_clean_satisfied_tracker_is_never_selected_and_nothing_is_staged() {
+    let mut c = Chain::new();
+    c.step(start_with(1, &[1], &[0], Some(5))).unwrap();
+    let mut inputs = Inputs::default();
+    inputs.deps.insert(tk(1), set(&[1]));
+    inputs.covered.insert(tk(1));
+    let p = plan(&c, 20, 10, &inputs);
+    assert!(p.updates.is_empty());
+    let before = whole_db(&c.d);
+    c.step(apply(p)).unwrap();
+    let after = whole_db(&c.d);
+    let retention: Vec<_> = after
+        .symmetric_difference(&before)
+        .filter(|(family, key, _)| family == cf::STATE && key.starts_with(PREFIX))
+        .collect();
+    assert!(retention.is_empty(), "{retention:?}");
+    assert_eq!(
+        store::tracker_state(&c.d, &ns(), &tk(1), Presence::Required)
+            .unwrap()
+            .unwrap()
+            .coverage_satisfied_since_height(),
+        Some(5)
+    );
+}
+
+#[test]
+fn r10_after_a_reassignment_since_restarts_at_the_next_covered_recompute() {
+    const OAB: u64 = 10;
+    let mut c = Chain::new();
+    c.step(start_with(1, &[1, 2], &[0, 0], Some(1))).unwrap();
+    let sat = |c: &Chain, deps: &BTreeSet<Address>, head: u64| {
+        store::retention_satisfied_at_read(&c.d, &ns(), &tk(1), deps, head, OAB).unwrap()
+    };
+    assert!(sat(&c, &set(&[1, 2]), 11));
+    // Reassignment at h = 30: the file's dependency set becomes {1, 3}.
+    let moved = set(&[1, 3]);
+    assert!(!sat(&c, &moved, 30));
+    assert!(!sat(&c, &moved, u64::MAX), "the earlier since never survives");
+    let mut inputs = Inputs::default();
+    inputs.deps.insert(tk(1), moved.clone());
+    // Not covered at h' = 31: since None.
+    c.step(apply(plan(&c, 31, 1, &inputs))).unwrap();
+    assert!(!sat(&c, &moved, u64::MAX));
+    // Covered at h' = 32: since = 32.
+    inputs.covered.insert(tk(1));
+    c.step(apply(plan(&c, 32, 1, &inputs))).unwrap();
+    assert!(!sat(&c, &moved, 32 + OAB - 1));
+    assert!(sat(&c, &moved, 32 + OAB));
+}
+
+#[test]
+fn r10_the_bound_defers_the_rest_and_overflow_clears_nothing() {
+    let mut c = Chain::new();
+    for k in 1..=5 {
+        c.step(start_with(k, &[1], &[0], Some(1))).unwrap();
+    }
+    c.step(bump(1, Some(0), 6)).unwrap();
+    let mut inputs = Inputs::default();
+    for k in 1..=5 {
+        inputs.deps.insert(tk(k), set(&[1]));
+        inputs.covered.insert(tk(k));
+    }
+    let dirty = |c: &Chain| {
+        (1..=5u8)
+            .filter(|&k| store::tracker_dirty_at_read(&c.d, &ns(), &tk(k), &set(&[1])).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(dirty(&c), vec![1, 2, 3, 4, 5]);
+
+    // Bound 0: nothing selected, nothing written, the cursor unchanged.
+    let p = plan(&c, 7, 0, &inputs);
+    assert!(p.updates.is_empty());
+    assert_eq!(p.next, RecomputeCursor::start());
+
+    let p = plan(&c, 7, 2, &inputs);
+    assert_eq!(selected(&p), vec![tk(1), tk(2)]);
+    c.step(apply(p)).unwrap();
+    assert_eq!(dirty(&c), vec![3, 4, 5], "past the bound: still Dirty");
+    let p = plan(&c, 8, 2, &inputs);
+    assert_eq!(selected(&p), vec![tk(3), tk(4)]);
+    c.step(apply(p)).unwrap();
+    // A new bump re-dirties 1 and 2 before the cursor wraps.
+    c.step(bump(1, Some(0), 9)).unwrap();
+    let p = plan(&c, 10, 2, &inputs);
+    assert_eq!(selected(&p), vec![tk(5), tk(1)], "after the cursor, wrapping");
+    c.step(apply(p)).unwrap();
+    assert_eq!(
+        store::recompute_cursor(&c.d, &ns()).unwrap(),
+        Some(RecomputeCursor::after(tk(1)))
+    );
+}
+
+#[test]
+fn r10_the_selection_is_the_kernel_cursor_selection() {
+    let mut seed: u64 = 0xD7A;
+    let mut rand = |n: u64| {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let mut c = Chain::new();
+    for k in 1..=9u8 {
+        let since = if rand(2) == 0 { None } else { Some(1) };
+        c.step(start_with(k, &[1, 2], &[0, 0], since)).unwrap();
+    }
+    let mut cursor = RecomputeCursor::start();
+    for round in 0..30u64 {
+        let mut inputs = Inputs::default();
+        for k in 1..=9u8 {
+            let deps = if rand(3) == 0 { set(&[1]) } else { set(&[1, 2]) };
+            inputs.deps.insert(tk(k), deps);
+            if rand(2) == 0 {
+                inputs.covered.insert(tk(k));
+            }
+        }
+        if rand(4) == 0 {
+            c.step(bump((rand(2) + 1) as u8, Some(0), c.height + 1)).unwrap();
+        }
+        let eligible: BTreeSet<TrackerKey> = (1..=9u8)
+            .filter(|&k| {
+                let state = store::tracker_state(&c.d, &ns(), &tk(k), Presence::Required)
+                    .unwrap()
+                    .unwrap();
+                state.coverage_satisfied_since_height().is_none()
+                    || store::tracker_dirty_at_read(&c.d, &ns(), &tk(k), &inputs.deps[&tk(k)])
+                        .unwrap()
+            })
+            .map(tk)
+            .collect();
+        let bound = rand(4);
+        let expected = cursor.select(&eligible, bound);
+        let p = plan(&c, 100 + round, bound, &inputs);
+        assert_eq!(selected(&p), expected.selected, "round {round}");
+        assert_eq!(p.next, expected.next, "round {round}");
+        cursor = expected.next;
+        c.step(apply(p)).unwrap();
+    }
+}
+
+#[test]
+fn r10_a_recompute_is_undone_exactly() {
+    let mut c = Chain::new();
+    c.step(start_with(1, &[1], &[0], None)).unwrap();
+    let before = rows(&c.d);
+    let mut inputs = Inputs::default();
+    inputs.deps.insert(tk(1), set(&[1, 2]));
+    inputs.covered.insert(tk(1));
+    let b = c.step(apply(plan(&c, 5, 1, &inputs))).unwrap();
+    assert_ne!(rows(&c.d), before);
+    undo(&c.d, &b);
+    assert_eq!(rows(&c.d), before);
+}
+
+#[test]
+fn r10_an_input_error_fails_the_plan() {
+    struct Failing;
+    impl store::RecomputeInputs for Failing {
+        fn dependencies(
+            &self,
+            _key: &TrackerKey,
+            _record: &TrackerIndexRecord,
+        ) -> Result<BTreeSet<Address>, TrackerStoreError> {
+            Err(TrackerStoreError::Mismatch { what: "test input" })
+        }
+        fn coverage_ok(
+            &self,
+            _key: &TrackerKey,
+            _record: &TrackerIndexRecord,
+        ) -> Result<bool, TrackerStoreError> {
+            Ok(true)
+        }
+    }
+    let mut c = Chain::new();
+    c.step(start_with(1, &[1], &[0], None)).unwrap();
+    let err = store::plan_recompute(&c.d, &ns(), 5, 1, &Failing)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        err,
+        "retention tracker store: the tracker state and index disagree on test input"
+    );
+}
+
+// ── 129-C R-R2: no tracker with R_job = 0 ──────────────────────────────────
+
+#[test]
+fn a_tracker_with_r_job_zero_is_refused_by_store_and_kernel_alike() {
+    let mut rec = record(1, 1, &[1], &[1]);
+    rec.r_job = 0;
+    let state = TrackerState::new(tk(1), 0, 4, vec![], None, None).unwrap();
+    let mut kernel = RetentionReverseIndex::new();
+    assert_eq!(
+        kernel.insert_tracker(tk(1), rec.clone(), &limits()),
+        Err(PoolError::RetentionTrackerZeroReplication)
+    );
+    let mut c = Chain::new();
+    let before = whole_db(&c.d);
+    let err = c
+        .step(Box::new(move |v| store::start_tracking(v, &ns(), &state, &rec, &limits())))
+        .unwrap_err();
+    assert_eq!(err, "retention tracker store: retention tracker has R_job = 0");
+    assert_eq!(whole_db(&c.d), before, "nothing staged");
 }

@@ -10,7 +10,11 @@
 //!
 //! # What it provides
 //!
-//! The storage half of #129 scopes (3), (5) and (6), and only that half:
+//! The storage half of #129 scopes (3), (5) and (6), and, under the owner's
+//! 2026-11-29 adoption of 129-A, C, D, E and F (semantics only, values
+//! unratified), the epoch-independent parts of scopes (1), (4) and (5): the
+//! per-archive generation, Dirty evaluated at each consequential read, and the
+//! bounded recompute step.
 //!
 //! | id | obligation | how it holds | tests in `tests/retention_tracker_store.rs` |
 //! |----|------------|--------------|------------------------------------------------|
@@ -20,6 +24,9 @@
 //! | R4 | Every read fails closed: missing when required, present when absent, truncated, extended, of another version, under another key, out of canonical order or with a count that disagrees is an error, never "no tracker". | Fixed-width codecs that repeat their own key, checked before use. | `r4_*` |
 //! | R5 | Every write states what it expects and checks it first: start refuses a tracked key, replace and remove refuse an unknown one, and none overwrites a row it cannot decode. A refused write stages nothing. | Every check runs before the first staged write. | `r5_*` |
 //! | R6 | The stored indexes answer exactly what the in-memory kernel [`crate::compute_pool::RetentionReverseIndex`] answers for the same operations, including its refusals and its per-tracker and per-job bounds. | The same [`ReverseIndexLimits`] check; the same job-entry arithmetic. | `r6_*` |
+//! | R8 | (129-E) An archive's `status_generation` is a row of its own, absent reading as 0; a bump writes `gen + 1` checked, and below the pool gate writes nothing. | [`archive_generation`], [`bump_archive_generation`]; the row is journal-reverted like every row here and uncommitted. | `r8_*` |
+//! | R9 | (129-A R-H3, scope (4)) Dirty and `RetentionSatisfied` are evaluated at the read, against the stored current generations; a read error is an error, never clean. | [`tracker_dirty_at_read`], [`retention_satisfied_at_read`] over the kernels [`crate::compute_pool::retention_tracker_dirty`] and [`crate::compute_pool::retention_satisfied`]. | `r9_*` |
+//! | R10 | (129-D R-S1, R-S2) The recompute visits, from the stored cursor in key order and wrapping, at most the bound of the trackers that are Dirty or have no `since`; each gets `since := H` if coverage holds at the recompute point and `None` otherwise, never an earlier `since`. Overflow defers and clears nothing. | [`plan_recompute`] (read-only) then [`apply_recompute`]; the selection is [`crate::compute_pool::RecomputeCursor::select`]'s. | `r10_*` |
 //! | R7 | Rows stay in their own namespaces. | [`Namespaces::check`] refuses a layout outside the database's families, in a family a committed digest folds in full, overlapping the account range, or with two kinds whose prefixes overlap. | `r7_*` |
 //!
 //! # What is deliberately NOT decided here
@@ -27,15 +34,21 @@
 //! * **The tracker key's derivation** (#129 scope (3)): it includes
 //!   `file_assignment_epoch_commitment`, which depends on D-E. A
 //!   [`TrackerKey`] is taken as given.
-//! * **What `height` means (D-H) and which epochs count (D-E).** The epochs and
-//!   archives a tracker is indexed under, and the dependency generations it
-//!   records, are the caller's.
-//! * **`R_job`, where it is fixed, and whether 0 is refused there.** Stored as
-//!   given; 0 is not refused here.
-//! * **Whether `since` carries over a reassignment.** `since` and
-//!   `last_computed_height` are stored as given.
-//! * **The per-archive `status_generation`** (#129 scope (1)). Generations
-//!   are stored as the caller recorded them; nothing here reads a current one.
+//! * **Which epochs count (D-E, 129-B, PENDING).** The epochs and archives a
+//!   tracker is indexed under, its dependency set at a read or a recompute, and
+//!   `coverage_ok` at the recompute point are the caller's
+//!   ([`RecomputeInputs`]). 129-B's epoch Dirty clause (R-E3) is not here.
+//! * **What `height` means (129-A, adopted).** The executing block: a recompute
+//!   is told its block height `H`, and reads are evaluated where they are
+//!   made. Where the recompute runs in a block (after the last transaction,
+//!   before challenge generation, R-H2) is the executor's; nothing calls it.
+//! * **`R_job` (129-C, adopted).** It is fixed at job creation (C1, not here);
+//!   a tracker with `R_job = 0` is refused by the shared per-tracker bound
+//!   check ([`PoolError::RetentionTrackerZeroReplication`]), and a recompute
+//!   never finds coverage for one.
+//! * **Which transitions bump a generation (129-E R-G2).** [`bump_archive_generation`]
+//!   is the write; its call sites follow the final registry transition table,
+//!   which is not settled, so no executor path calls it.
 //! * **Every limit.** [`ReverseIndexLimits`] is an argument of every call that
 //!   can grow the indexes; no value is chosen.
 //! * **Where rows live.** The family and prefix of each row kind come from an
@@ -70,9 +83,11 @@
 //!   "SRJE" ‖ v ‖ job(32) ‖ entries u64                          (entries >= 1)
 //! cursor         key: prefix
 //!   "SRCU" ‖ v ‖ flag u8 ‖ tracker(32)               (tracker zero if flag 0)
+//! archive gen.   key: prefix ‖ archive(20)
+//!   "SRGN" ‖ v ‖ archive(20) ‖ generation u64          (generation >= 1)
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sumchain_primitives::{Address, Hash};
 use sumchain_storage::db::{cf, Database, ALL_CFS};
@@ -81,8 +96,8 @@ use sumchain_storage::schema::ACCOUNT_KEY_PREFIX;
 use sumchain_storage::StorageError;
 
 use crate::compute_pool::{
-    FileIndexEntry, JobId, PoolError, RecomputeCursor, ReverseIndexLimits, TrackerIndexRecord,
-    TrackerKey,
+    retention_satisfied, retention_tracker_dirty, FileIndexEntry, JobId, PoolError,
+    RecomputeCursor, ReverseIndexLimits, TrackerIndexRecord, TrackerKey,
 };
 
 /// The only row version this binary writes or reads.
@@ -95,6 +110,7 @@ const FILE_MAGIC: [u8; 4] = *b"SRFM";
 const JOB_MAGIC: [u8; 4] = *b"SRJM";
 const JOB_ENTRIES_MAGIC: [u8; 4] = *b"SRJE";
 const CURSOR_MAGIC: [u8; 4] = *b"SRCU";
+const GENERATION_MAGIC: [u8; 4] = *b"SRGN";
 
 /// Families a committed digest folds in full. A row there would change the
 /// state root as soon as that digest's gate opens.
@@ -110,10 +126,12 @@ pub enum RowKind {
     JobMember,
     JobEntries,
     Cursor,
+    /// The per-archive `status_generation` (129-E).
+    ArchiveGeneration,
 }
 
 impl RowKind {
-    pub const ALL: [RowKind; 7] = [
+    pub const ALL: [RowKind; 8] = [
         RowKind::TrackerState,
         RowKind::IndexRecord,
         RowKind::ArchiveMember,
@@ -121,6 +139,7 @@ impl RowKind {
         RowKind::JobMember,
         RowKind::JobEntries,
         RowKind::Cursor,
+        RowKind::ArchiveGeneration,
     ];
 }
 
@@ -921,6 +940,245 @@ pub fn recompute_cursor(
     }
 }
 
+// ── Per-archive status generation (129-E) ──────────────────────────────────
+
+fn encode_generation(archive: &Address, generation: u64) -> Vec<u8> {
+    encode_marker(
+        GENERATION_MAGIC,
+        &[archive.as_bytes(), &generation.to_be_bytes()],
+    )
+}
+
+fn decode_generation(bytes: &[u8], archive: &Address) -> Result<u64, RecordError> {
+    let len = 6 + 20 + 8;
+    let mut r = Reader::open(bytes, GENERATION_MAGIC, len)?;
+    r.expect_len(len)?;
+    if &r.take::<20>() != archive.as_bytes() {
+        return Err(RecordError::KeyMismatch);
+    }
+    match r.u64() {
+        0 => Err(RecordError::Zero {
+            what: "archive status generation",
+        }),
+        n => Ok(n),
+    }
+}
+
+/// An archive's current `status_generation` (129-E R-G1): its row's value, or
+/// 0 when no row is stored. A stored 0 is refused, so "never bumped" has one
+/// representation.
+pub fn archive_generation(
+    rows: &(impl RowSource + ?Sized),
+    ns: &Namespaces,
+    archive: &Address,
+) -> Result<u64, TrackerStoreError> {
+    let (family, row) = ns.key(RowKind::ArchiveGeneration, &[archive.as_bytes()]);
+    match rows.get_row(family, &row)? {
+        None => Ok(0),
+        Some(bytes) => {
+            decode_generation(&bytes, archive).map_err(refused(RowKind::ArchiveGeneration))
+        }
+    }
+}
+
+/// Whether the pool gate is open at `height` (129-E R-G3): set, and at most
+/// `height`.
+pub fn pool_gate_open(pool_gate: Option<u64>, height: u64) -> bool {
+    pool_gate.is_some_and(|gate| height >= gate)
+}
+
+// ── Dirty and RetentionSatisfied at a read (129-A R-H3, scope (4), (7)) ────
+
+/// The current generation of every archive `state` records, each read once.
+/// A read error is returned, never taken for a match or a mismatch.
+fn recorded_current_generations(
+    rows: &(impl RowSource + ?Sized),
+    ns: &Namespaces,
+    state: &TrackerState,
+) -> Result<BTreeMap<Address, u64>, TrackerStoreError> {
+    let mut out = BTreeMap::new();
+    for (archive, _) in state.dependency_generations() {
+        out.insert(*archive, archive_generation(rows, ns, archive)?);
+    }
+    Ok(out)
+}
+
+fn dirty_against(
+    rows: &(impl RowSource + ?Sized),
+    ns: &Namespaces,
+    state: &TrackerState,
+    dependencies: &BTreeSet<Address>,
+) -> Result<bool, TrackerStoreError> {
+    let current = recorded_current_generations(rows, ns, state)?;
+    let dependencies: Vec<Address> = dependencies.iter().copied().collect();
+    Ok(retention_tracker_dirty(
+        state.dependency_generations(),
+        &dependencies,
+        |archive| current.get(archive).copied(),
+    ))
+}
+
+/// Whether tracker `key` is Dirty at this read (#129 scope (4)): a recorded
+/// generation differs from the archive's stored current one, or the recorded
+/// archives are not exactly `dependencies`, the tracker's dependency set
+/// recomputed by the caller at this read (which archives belong in it is
+/// 129-B's, pending). Evaluated where it is called, against the rows `rows`
+/// shows at that point (129-A R-H3): a generation bumped earlier in the same
+/// block makes the tracker Dirty at once, with no write to the tracker.
+///
+/// Fails closed: an untracked key or an undecodable row is an error.
+pub fn tracker_dirty_at_read(
+    rows: &(impl RowSource + ?Sized),
+    ns: &Namespaces,
+    key: &TrackerKey,
+    dependencies: &BTreeSet<Address>,
+) -> Result<bool, TrackerStoreError> {
+    let state = tracker_state(rows, ns, key, Presence::Required)?
+        .expect("a Required read returns a row or an error");
+    dirty_against(rows, ns, &state, dependencies)
+}
+
+/// `RetentionSatisfied` for tracker `key` at a consequential read
+/// (maturation, reward eligibility, settlement; #129 scope (7)): not Dirty at
+/// this read ([`tracker_dirty_at_read`]), `since` set, and
+/// `head >= since + output_availability_blocks` (checked). `head` is the
+/// height the read is made at and `output_availability_blocks` is injected;
+/// no value is chosen here. C4's settlement revalidation is separate.
+///
+/// Fails closed: an untracked key or an undecodable row is an error, which a
+/// caller must treat as not satisfied.
+pub fn retention_satisfied_at_read(
+    rows: &(impl RowSource + ?Sized),
+    ns: &Namespaces,
+    key: &TrackerKey,
+    dependencies: &BTreeSet<Address>,
+    head: u64,
+    output_availability_blocks: u64,
+) -> Result<bool, TrackerStoreError> {
+    let state = tracker_state(rows, ns, key, Presence::Required)?
+        .expect("a Required read returns a row or an error");
+    let dirty = dirty_against(rows, ns, &state, dependencies)?;
+    Ok(retention_satisfied(
+        dirty,
+        state.coverage_satisfied_since_height(),
+        head,
+        output_availability_blocks,
+    ))
+}
+
+// ── Bounded recompute (129-D R-S1, R-S2; scope (5)) ────────────────────────
+
+/// What a recompute reads that turns on which epochs count (129-B, pending):
+/// supplied by the caller, evaluated at the recompute point of block `H`
+/// (129-A R-H2).
+pub trait RecomputeInputs {
+    /// The tracker's dependency set now: the archives its file's current
+    /// assignment depends on.
+    fn dependencies(
+        &self,
+        key: &TrackerKey,
+        record: &TrackerIndexRecord,
+    ) -> Result<BTreeSet<Address>, TrackerStoreError>;
+
+    /// `coverage_ok(file_root, R_job)` now: every chunk has at least `R_job`
+    /// counted replicas.
+    fn coverage_ok(
+        &self,
+        key: &TrackerKey,
+        record: &TrackerIndexRecord,
+    ) -> Result<bool, TrackerStoreError>;
+}
+
+/// One block's recompute, computed read-only by [`plan_recompute`] and
+/// written by [`apply_recompute`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecomputePlan {
+    /// The block height `H` the recompute runs in.
+    pub height: u64,
+    /// The recomputed states, in visiting order.
+    pub updates: Vec<TrackerState>,
+    /// Where the next block's recompute resumes.
+    pub next: RecomputeCursor,
+}
+
+/// Plan block `height`'s recompute (129-D R-S2): from the stored cursor (the
+/// start if none is stored), visit tracker keys in ascending order, wrapping
+/// once, and select at most `max_retention_updates_per_block` of those that
+/// are Dirty against `inputs.dependencies` or have no `since`. The selection
+/// is exactly [`RecomputeCursor::select`] over the set of such trackers;
+/// trackers past the bound are not evaluated, and stay as they are.
+///
+/// Each selected tracker is recomputed (R-S1): `since := Some(height)` if
+/// `inputs.coverage_ok` holds and `R_job > 0`, otherwise `None` (an earlier
+/// `since` never survives); its recorded dependencies become
+/// `inputs.dependencies` at their stored current generations;
+/// `last_computed_height := Some(height)`. A tracker that is clean and has a
+/// `since` is never selected, so a satisfied tracker keeps its `since`.
+///
+/// Overflow fails closed: a tracker that is not selected is not marked clean,
+/// and Dirty is a read-time predicate, so it stays unsatisfied. The next
+/// cursor is the last selected key, or the stored one if none was selected.
+///
+/// Read-only. Fails on any undecodable row or input error, staging nothing.
+pub fn plan_recompute(
+    rows: &(impl RowSource + ?Sized),
+    ns: &Namespaces,
+    height: u64,
+    max_retention_updates_per_block: u64,
+    inputs: &(impl RecomputeInputs + ?Sized),
+) -> Result<RecomputePlan, TrackerStoreError> {
+    let cursor = recompute_cursor(rows, ns)?.unwrap_or_else(RecomputeCursor::start);
+    let limit = usize::try_from(max_retention_updates_per_block).unwrap_or(usize::MAX);
+    let mut keys = Vec::new();
+    for (suffix, _) in bucket(rows, ns, RowKind::TrackerState, &[], 32)? {
+        keys.push(TrackerKey::from_bytes(suffix.try_into().expect("32 bytes")));
+    }
+    // Visiting order: after the cursor to the end, then the start through the
+    // cursor; the same order `RecomputeCursor::select` uses.
+    let split = match cursor.last() {
+        None => 0,
+        Some(last) => keys.partition_point(|k| k <= last),
+    };
+    let mut updates = Vec::new();
+    for key in keys[split..].iter().chain(keys[..split].iter()) {
+        if updates.len() >= limit {
+            break;
+        }
+        let state = tracker_state(rows, ns, key, Presence::Required)?
+            .expect("a Required read returns a row or an error");
+        let record = required_index(rows, ns, key)?;
+        let dependencies = inputs.dependencies(key, &record)?;
+        let eligible = state.coverage_satisfied_since_height().is_none()
+            || dirty_against(rows, ns, &state, &dependencies)?;
+        if !eligible {
+            continue;
+        }
+        let covered = state.r_job() > 0 && inputs.coverage_ok(key, &record)?;
+        let mut generations = Vec::with_capacity(dependencies.len());
+        for archive in &dependencies {
+            generations.push((*archive, archive_generation(rows, ns, archive)?));
+        }
+        let recomputed = TrackerState::new(
+            *key,
+            state.r_job(),
+            state.chunk_count(),
+            generations,
+            covered.then_some(height),
+            Some(height),
+        )
+        .map_err(refused(RowKind::TrackerState))?;
+        updates.push(recomputed);
+    }
+    let next = updates
+        .last()
+        .map_or(cursor, |state| RecomputeCursor::after(state.key()));
+    Ok(RecomputePlan {
+        height,
+        updates,
+        next,
+    })
+}
+
 // ── Writes (execution view only) ───────────────────────────────────────────
 
 fn file_member_entries(key: &TrackerKey, record: &TrackerIndexRecord) -> Vec<FileIndexEntry> {
@@ -1234,6 +1492,56 @@ pub fn store_cursor(
     let (family, row) = ns.key(RowKind::Cursor, &[]);
     view.put(family, &row, &encode_cursor(cursor))?;
     Ok(())
+}
+
+/// Bump `archive`'s `status_generation` for one status-changing step of
+/// block `height` (129-E R-G2): write `gen + 1`, checked, and return it. Below
+/// the pool gate, or with it unset, write nothing and return `None` (R-G3), so
+/// dormant blocks' write sets are unchanged. A caller bumps once per step: a
+/// same-block Active → Slashed → Active round trip is two bumps.
+///
+/// Refused, staging nothing: an undecodable stored row, and a generation at
+/// `u64::MAX` ([`PoolError::Overflow`]), which fails the step.
+pub fn bump_archive_generation(
+    view: &mut ExecutionView<'_, '_>,
+    ns: &Namespaces,
+    archive: &Address,
+    pool_gate: Option<u64>,
+    height: u64,
+) -> Result<Option<u64>, TrackerStoreError> {
+    if !pool_gate_open(pool_gate, height) {
+        return Ok(None);
+    }
+    let next = archive_generation(&*view, ns, archive)?
+        .checked_add(1)
+        .ok_or(PoolError::Overflow("archive status generation"))?;
+    let (family, row) = ns.key(RowKind::ArchiveGeneration, &[archive.as_bytes()]);
+    view.put(family, &row, &encode_generation(archive, next))?;
+    Ok(Some(next))
+}
+
+/// Write a [`plan_recompute`] result: each recomputed state through
+/// [`update_state`]'s checks, then the cursor, only if it moved. Every update
+/// is checked before the first is staged, so a refused plan stages nothing,
+/// and a plan with nothing selected stages nothing.
+pub fn apply_recompute(
+    view: &mut ExecutionView<'_, '_>,
+    ns: &Namespaces,
+    plan: &RecomputePlan,
+) -> Result<(), TrackerStoreError> {
+    let stored = recompute_cursor(&*view, ns)?;
+    for state in &plan.updates {
+        let record = required_index(&*view, ns, &state.key)?;
+        tracker_state(&*view, ns, &state.key, Presence::Required)?;
+        check_state_matches(state, &record)?;
+    }
+    for state in &plan.updates {
+        update_state(view, ns, state)?;
+    }
+    if stored.unwrap_or_else(RecomputeCursor::start) == plan.next {
+        return Ok(());
+    }
+    store_cursor(view, ns, &plan.next)
 }
 
 #[cfg(test)]
