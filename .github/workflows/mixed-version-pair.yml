@@ -41,12 +41,12 @@ on:
         description: 'Verified (W1) sha256 of the NEW release x86_64 sumchain binary'
         required: true
         type: string
-        default: 'af60d3a7de30713a796f5b0b0b881c4d5643d36d94f1869a87a7ee05dfe756ff'
+        default: '0d0834a1cf9fb3751fec5b2c5d2377113a0b164c9177d7b92cddc681434fac7e'
       new_aarch64_sha256:
         description: 'Verified (W1) sha256 of the NEW release aarch64 sumchain binary'
         required: true
         type: string
-        default: '1c10abc904c3178b9bbc3a6c974fc1c55ac7b18e0c890a720bcf699bc02b205c'
+        default: 'bb9631d06c21a29aa5a74c79c032579c70d52ed7ed9e085de2c19327fc85a9c0'
   pull_request:
     paths:
       - '.github/workflows/mixed-version-pair.yml'
@@ -55,14 +55,14 @@ on:
 permissions: {}
 
 # Defaults (pull requests): the deployed release and the next one, with the node-binary sha256 each W1 verified
-# (b532125b: 2026-11-23; 5c6b0605: 2026-12-06). The extracted binaries must equal these before anything runs.
+# (b532125b: 2026-11-23; 8e3717c8: 2026-12-11). The extracted binaries must equal these before anything runs.
 env:
   DEFAULT_OLD: b532125b330fa9fbf1d20fe89ffbff57120c5aca
-  DEFAULT_NEW: 5c6b0605d297892bb5e2d6fd3917e693d23e25ef
+  DEFAULT_NEW: 8e3717c82d7f51e426aedab1f16382ca366f2c51
   DEFAULT_OLD_X86_64_SHA256: eacb6be9c222ca8a8bca95872d59c89791eac3d7ef521eda47eb1ce072cf414c
   DEFAULT_OLD_AARCH64_SHA256: e7bc1a5f08cd602d1cff393159a380a934511c72cfe4ef40d69b5a5ae45eeeb5
-  DEFAULT_NEW_X86_64_SHA256: af60d3a7de30713a796f5b0b0b881c4d5643d36d94f1869a87a7ee05dfe756ff
-  DEFAULT_NEW_AARCH64_SHA256: 1c10abc904c3178b9bbc3a6c974fc1c55ac7b18e0c890a720bcf699bc02b205c
+  DEFAULT_NEW_X86_64_SHA256: 0d0834a1cf9fb3751fec5b2c5d2377113a0b164c9177d7b92cddc681434fac7e
+  DEFAULT_NEW_AARCH64_SHA256: bb9631d06c21a29aa5a74c79c032579c70d52ed7ed9e085de2c19327fc85a9c0
 
 jobs:
   pair:
