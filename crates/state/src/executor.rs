@@ -543,6 +543,11 @@ impl Drop for ContractBlockScope<'_> {
 }
 
 impl BlockExecutor {
+    /// C5 registry freeze (dormant): the chain parameters this executor runs.
+    pub fn chain_params(&self) -> &ChainParams {
+        &self.params
+    }
+
     /// Create a new block executor
     pub fn new(state: Arc<StateManager>, db: Arc<Database>, params: ChainParams) -> Self {
         let contract_executor = ContractExecutorState::new(db.clone(), params.clone());
@@ -2167,6 +2172,51 @@ impl BlockExecutor {
                                 })
                             }
                         }
+                    }
+                    TxPayload::Governance(gov)
+                        if matches!(
+                            gov.operation,
+                            sumchain_primitives::governance::GovernanceOperation::RegistryRegister
+                                | sumchain_primitives::governance::GovernanceOperation::RegistryDisable
+                        ) =>
+                    {
+                        // C5 registry ingress (dormant). Backstop: below the
+                        // registry gate this is an execution ERROR, never a
+                        // receipt, so a missed validation cannot yield a block.
+                        if !crate::registry_ingress::registry_gate_open(&self.params, block_height) {
+                            return Err(StateError::BlockValidation(format!(
+                                "registry operation executed below its activation height {block_height}"
+                            )));
+                        }
+                        let op = if gov.operation
+                            == sumchain_primitives::governance::GovernanceOperation::RegistryRegister
+                        {
+                            crate::registry_ingress::RegistryIngressOp::Register
+                        } else {
+                            crate::registry_ingress::RegistryIngressOp::Disable
+                        };
+                        let registry_params =
+                            crate::registry_ingress::chain_registry_params(&self.params);
+                        let genesis_hash = sumchain_storage::BlockStore::new(&self.db)
+                            .get_hash_by_height(0)?
+                            .map(|h| *h.as_bytes());
+                        crate::governance_executor::execute_registry_ingress(
+                            view,
+                            self.state.chain_id(),
+                            &self.params,
+                            op,
+                            &gov.data,
+                            &v2_tx.from,
+                            v2_tx.fee,
+                            proposer,
+                            block_height,
+                            tx_hash,
+                            active_validator_pubkeys,
+                            crate::registry_ingress::RegistryIngressContext {
+                                params: &registry_params,
+                                genesis_block_hash: genesis_hash.as_ref(),
+                            },
+                        )
                     }
                     TxPayload::Governance(gov) => {
                         // Governance v1 (RecordOnly) executor. Behind the P1
@@ -3856,6 +3906,16 @@ impl BlockExecutor {
             .map_err(StateError::BlockValidation)?;
         }
 
+        // C5 registry ingress (dormant, per-block cap): the executor backstop.
+        // Above the cap the block is an execution error before any
+        // transaction runs, so a missed validation cannot yield a block.
+        crate::registry_ingress::check_block_registry_cap(
+            &self.params,
+            block.height(),
+            &block.transactions,
+        )
+        .map_err(StateError::BlockValidation)?;
+
         // Capture WHICH block this execution is for, before executing it. The
         // accumulator and receipts prove artifacts came from an execution; the
         // subject proves they came from an execution of this block, so a
@@ -4839,6 +4899,21 @@ impl BlockExecutor {
             data.extend_from_slice(account_digest.as_bytes());
         }
 
+        // C5 registry ingress (dormant): from the registry gate A, P(h) and R(h)
+        // after the account fold and before the parent accumulator. Below A
+        // nothing is computed, so the root is byte-identical to the dormant one.
+        if crate::registry_ingress::registry_gate_open(&self.params, block.height()) {
+            // As execution reads it: T_min and W are committed only with the
+            // genesis hash present (#348 `ready`).
+            let genesis_hash = sumchain_storage::BlockStore::new(&self.db)
+                .get_hash_by_height(0)?
+                .map(|h| *h.as_bytes());
+            let p = crate::registry_ingress::registry_params_digest(&self.params, genesis_hash.as_ref());
+            let r = crate::registry_ingress::v_registry_state_digest(view)?;
+            data.extend_from_slice(p.as_bytes());
+            data.extend_from_slice(r.as_bytes());
+        }
+
         // Mix with the parent's accumulator (from before this block's execution).
         data.extend_from_slice(parent_accumulator.as_bytes());
 
@@ -5173,6 +5248,15 @@ impl BlockExecutor {
         // Block contract gas budget (#279): declared limits, checked before
         // anything executes. No budget below the metering gate.
         crate::contract_metering::check_block_contract_gas(
+            &self.params,
+            block.header.height,
+            &block.transactions,
+        )
+        .map_err(StateError::BlockValidation)?;
+
+        // C5 registry ingress (dormant, R<A> and the per-block cap): a governance operation 8 or 9
+        // below the registry gate makes the whole block invalid.
+        crate::registry_ingress::check_block_registry_ops(
             &self.params,
             block.header.height,
             &block.transactions,

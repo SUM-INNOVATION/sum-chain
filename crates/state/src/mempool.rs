@@ -512,6 +512,15 @@ impl EvictionHistory {
     }
 }
 
+/// C5 registry ingress (dormant): what admission needs to refuse a governance
+/// operation 8 or 9 while `current_height + 1 < A`. Without it, both are
+/// refused at every height (fail-closed).
+#[derive(Clone)]
+pub struct RegistryAdmission {
+    pub params: Arc<ChainParams>,
+    pub current_height: Arc<AtomicU64>,
+}
+
 /// Transaction mempool
 pub struct Mempool {
     /// All transactions by hash
@@ -547,6 +556,8 @@ pub struct Mempool {
     /// Node-local policy: refuse `ContractDeploy`/`ContractCall`. Off by
     /// default. See [`Mempool::set_refuse_contract_transactions`].
     refuse_contract_transactions: AtomicBool,
+    /// C5 registry ingress (dormant): see [`RegistryAdmission`].
+    registry_admission: Option<RegistryAdmission>,
     /// Optional inclusion policy context. `None` in tests and in paths that
     /// construct a bare pool; a production node wires it via
     /// [`Mempool::with_inclusion_policy`], and nothing below is enforced
@@ -1245,6 +1256,7 @@ impl Mempool {
             education_admission: None,
             signature_admission: None,
             refuse_contract_transactions: AtomicBool::new(false),
+            registry_admission: None,
             inclusion_policy: None,
             sponsored_in_flight: RwLock::new(HashMap::new()),
             messaging_quota_admission: None,
@@ -1435,6 +1447,32 @@ impl Mempool {
         .map_err(|_| StateError::InvalidSignature)
     }
 
+    /// C5 registry ingress (dormant): wire the registry admission context.
+    pub fn with_registry_admission(mut self, admission: RegistryAdmission) -> Self {
+        self.registry_admission = Some(admission);
+        self
+    }
+
+    /// C5 registry ingress (dormant): refuse a governance operation 8 or 9 while
+    /// the next block (`current_height + 1`) is below the registry gate A.
+    fn check_registry_admission(&self, tx: &SignedTransaction) -> Result<()> {
+        if crate::registry_ingress::registry_op_of(tx).is_none() {
+            return Ok(());
+        }
+        let open = self.registry_admission.as_ref().is_some_and(|ctx| {
+            let next = ctx.current_height.load(Ordering::Relaxed).saturating_add(1);
+            crate::registry_ingress::registry_gate_open(&ctx.params, next)
+        });
+        if open {
+            Ok(())
+        } else {
+            Err(StateError::BlockValidation(
+                "registry operation refused at admission: the next block is below the registry activation height"
+                    .into(),
+            ))
+        }
+    }
+
     /// Add a transaction to the mempool
     pub fn add(&self, tx: SignedTransaction) -> Result<Hash> {
         let hash = tx.hash();
@@ -1459,6 +1497,8 @@ impl Mempool {
         // variant. Returned key (if any) is stamped into
         // `education_in_flight` AFTER all other admission checks pass.
         let education_key = self.check_education_admission(&tx)?;
+        // C5 registry ingress (dormant): R<A> at admission.
+        self.check_registry_admission(&tx)?;
         // BR1 beacon (#125) admission: deterministically reject beacon payloads
         // while the subprotocol is gate-closed (the default; fail-closed pending
         // #127). No-op for any non-beacon payload.

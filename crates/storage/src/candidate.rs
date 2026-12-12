@@ -496,6 +496,7 @@ impl<'db> ExecutedCandidate<'db> {
             acceptance,
             receipts: self.receipts,
             journals: self.journals,
+            publication_meta: Vec::new(),
         }
     }
 }
@@ -691,6 +692,9 @@ pub struct AcceptedCandidate<'db, 'a> {
     acceptance: Acceptance,
     receipts: Vec<Receipt>,
     journals: BlockJournals,
+    /// C5 registry freeze (dormant): `cf::META` rows staged in this block's publish
+    /// batch after the generic journal is derived, so no unwind removes them.
+    publication_meta: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl std::fmt::Debug for AcceptedCandidate<'_, '_> {
@@ -707,6 +711,13 @@ impl std::fmt::Debug for AcceptedCandidate<'_, '_> {
 }
 
 impl<'db, 'a> AcceptedCandidate<'db, 'a> {
+    /// C5 registry freeze (dormant): add one `cf::META` row to this block's publish
+    /// batch, outside the generic journal.
+    pub fn with_publication_meta(mut self, key: &[u8], value: &[u8]) -> Self {
+        self.publication_meta.push((key.to_vec(), value.to_vec()));
+        self
+    }
+
     /// The accumulator that will be published — the computed root, except on the
     /// legacy branch where it is the header's.
     pub fn accumulator(&self) -> Hash {
@@ -832,7 +843,11 @@ impl<'db, 'a> AcceptedCandidate<'db, 'a> {
             &self.receipts,
             &self.journals,
             &application_journal_bytes,
-        )
+        )?;
+        for (key, value) in &self.publication_meta {
+            self.overlay.put(cf::META, key, value)?;
+        }
+        Ok(())
     }
 }
 
