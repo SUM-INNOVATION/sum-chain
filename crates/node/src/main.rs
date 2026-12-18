@@ -24,6 +24,7 @@ mod consensus_wrapper;
 mod docclass_cli;
 mod employment_cli;
 mod finality_signer;
+mod finality_verifier;
 mod node;
 mod tx_broadcaster;
 
