@@ -445,8 +445,11 @@ fn finality_fields_registered() -> Vec<&'static str> {
 /// a `PENDING finality-e-cover` row that says so, and the set is the one the
 /// decision covers: the signing and validator-set domains, the vote,
 /// certificate and polka-proof magics and schemas, the nil block id and the
-/// round bound. No field may name one yet; the allocation commits them in one
-/// change, so a registered finality field with any row still PENDING fails.
+/// round bound, and, with the upgrade-manifest specification (A4) frozen on
+/// 2026-12-19, the manifest's identity, signing and handler domains, its magic,
+/// its schema and its quorum rule. No field may name one yet; the allocation
+/// commits them in one change, so a registered finality field with any row
+/// still PENDING fails.
 #[test]
 fn finality_e_cover_rows_are_pending_together() {
     let rows: Vec<[String; 5]> = census_rows()
@@ -470,6 +473,12 @@ fn finality_e_cover_rows_are_pending_together() {
             "certificate::CERT_MAGIC",
             "certificate::CERT_SCHEMA",
             "encoding::MAX_ROUND",
+            "manifest::D_HANDLER",
+            "manifest::D_MDIGEST",
+            "manifest::D_MSIGN",
+            "manifest::MANIFEST_MAGIC",
+            "manifest::MANIFEST_SCHEMA",
+            "manifest::QUORUM_RULE_HEADCOUNT",
             "proofs::POLKA_MAGIC",
             "proofs::POLKA_SCHEMA",
             "vote::D_VALSET",

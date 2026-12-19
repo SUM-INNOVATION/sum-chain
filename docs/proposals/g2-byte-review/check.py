@@ -7,7 +7,8 @@ FCRTv1: group C; D_VALSET: VS-1, settled by the owner, 2026-10-21; D_SIGNER,
 D_SIGNBYTES and FSGNv1: group A2, integral to the 413-byte record adopted by
 the owner, 2026-10-22, inferred; FEVDv1 and UCEVv1: group A3, the evidence
 records adopted by the owner, 2026-11-09; decision ledger). Every vector is
-SYNTHETIC/UNRATIFIED.
+SYNTHETIC/UNRATIFIED. The group A4 constants (CUPMv1, D_MDIGEST, D_MSIGN and
+D_HANDLER), frozen 2026-12-19 (decision ledger), are in `RATIFIED_HOME` too.
 
 Checks:
 1. BLAKE3 against the official test vectors.
@@ -183,6 +184,12 @@ RATIFIED_HOME = {
     # (decision ledger, "2026-11-09 owner ADOPTION addendum"). Dormant.
     "M_EVID": "crates/finality-foundations/src/evidence.rs",
     "M_UCONFLICT": "crates/finality-foundations/src/evidence.rs",
+    # Group A4 (B4): the manifest specification frozen 2026-12-19 (decision
+    # ledger). Dormant.
+    "M_MANIFEST": "crates/finality-foundations/src/manifest.rs",
+    "D_MDIGEST": "crates/finality-foundations/src/manifest.rs",
+    "D_MSIGN": "crates/finality-foundations/src/manifest.rs",
+    "D_HANDLER": "crates/finality-foundations/src/manifest.rs",
 }
 
 

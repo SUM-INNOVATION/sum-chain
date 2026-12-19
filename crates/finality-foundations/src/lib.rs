@@ -63,7 +63,11 @@
 //! | Object | Adopted by the owner, 2026-11-09 (decision ledger, "2026-11-09 owner ADOPTION addendum", B3); dormant, no node wiring | Implemented here |
 //! |--------|------|------------------|
 //! | `EquivocationEvidenceV1` (A3) | `FEVDv1\0`, schema 1, 363 bytes: two ratified vote bodies and signatures for one slot, `A.block_id < B.block_id` (nil against non-nil is a conflict; identical bodies are a duplicate, never evidence); both votes checked as a vote is before it counts | [`evidence::EquivocationEvidenceV1`], [`evidence::verify_evidence`] |
-//! | `UpgradeConflictEvidenceV1` (A3) | `UCEVv1\0`, schema 1, `573 + 66·(k_a + k_b)` bytes; the manifests opaque but for their signer count; both verified by an injected A4 verifier (B4 is not adopted), one sequence, `digest(A) < digest(B)` | [`evidence::UpgradeConflictEvidenceV1`], [`evidence::verify_upgrade_conflict`] |
+//! | `UpgradeConflictEvidenceV1` (A3) | `UCEVv1\0`, schema 1, `573 + Σ_A (2 + L) + Σ_B (2 + L)` bytes with each entry's `L` from the authenticated configuration (B3 item 3 as amended 2026-12-19), which is `573 + 66·(k_a + k_b)` under every configuration in force; the manifests opaque but for their signer count and entry indices; both verified by an injected manifest verifier, one sequence, `digest(A) < digest(B)` | [`evidence::UpgradeConflictEvidenceV1`], [`evidence::verify_upgrade_conflict`] |
+//!
+//! | Object | Frozen 2026-12-19 (decision ledger), with signature lengths from the authenticated configuration (B3 as amended); dormant, no node wiring | Implemented here |
+//! |--------|------|------------------|
+//! | `ConsensusUpgradeManifestV1` (A4, B4) | `CUPMv1\0`, schema 1, a 276-byte body (M1–M5); identity `BLAKE3(D_MDIGEST ‖ body)`; signed message `D_MSIGN ‖ body` (320 bytes); `278 + Σ (2 + L)` bytes with each entry's scheme and length from the authenticated configuration; Ed25519 under E1 the only scheme implemented; PQ-mandatory quorum and no-weakening transition rules; sequence 1 only (M4) for the v1 verifier | [`manifest`] |
 //! | D5 | The first valid record per slot is kept, under versioned keys in the existing `meta` column family (no new column family). No penalty. | Not here: `sumchain-storage` (`evidence_meta`) |
 //!
 //! | Object | Elements adopted by the owner, 2026-10-22 (decision ledger, as enumerated there); dormant, no node wiring | Implemented here |
@@ -77,7 +81,7 @@
 //!
 //! # Still unratified (deliberately absent)
 //!
-//! * Every other object layout: authorization manifest, handshake hint,
+//! * Every other object layout: handshake hint,
 //!   the validator-set commitment's preimage, and the
 //!   composition of every database key, including how a certificate is
 //!   stored (byte groups A4–A5 and the storage forms). Types here are
@@ -115,6 +119,7 @@ pub mod containment;
 pub mod context;
 pub mod encoding;
 pub mod evidence;
+pub mod manifest;
 pub mod proofs;
 pub mod signer;
 pub mod signer_file;
