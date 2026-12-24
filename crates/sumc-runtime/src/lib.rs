@@ -19,7 +19,7 @@ pub use executor::{
     ContractExecutor, ExecutionContext, ExecutionMode, ExecutionResult, MeteredCacheCapacity,
 };
 pub use metering::{
-    CostScheduleV1Provisional, METERED_COST_SCHEDULE, METERED_ENGINE_IDENTITY,
+    CostScheduleV1, METERED_COST_SCHEDULE, METERED_ENGINE_IDENTITY,
     METERING_VALUES_RATIFIED,
 };
 pub use gas::{Gas, GasCosts, GasMeter};

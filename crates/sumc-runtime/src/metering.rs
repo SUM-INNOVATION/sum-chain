@@ -1,4 +1,4 @@
-//! Consensus contract metering, version 1 — PROVISIONAL (#279).
+//! Consensus contract metering, version 1 (#279): schedule `sumc-cost-v1`.
 //!
 //! Dormant. Nothing here runs unless the chain's
 //! `contract_metering_enabled_from_height` gate is open at the executing
@@ -6,13 +6,14 @@
 //! executor uses [`crate::ContractExecutor`]'s unmetered engine exactly as
 //! before (identity [`crate::ENGINE_IDENTITY`]).
 //!
-//! # PROVISIONAL
+//! # Ratified values
 //!
-//! Every number in [`CostScheduleV1Provisional::PROVISIONAL`] is a placeholder
-//! taken from the #279 design note (§7.3, "sumc-cost-v1"). None is ratified,
-//! none is final, and none may be activated on a production chain until the
-//! schedule is benchmarked on validator-class hardware and frozen under a new,
-//! non-provisional identity. The mechanism is what this module provides.
+//! [`CostScheduleV1::V1`] is the ratified `sumc-cost-v1` schedule (owner,
+//! 2026-12-20): every weight was chosen so that the observed cost on the slowest
+//! measured machine is at most 0.5 ns per gas (rule D0, offline; nodes never
+//! check it). Once a chain activates metering these values are consensus: any
+//! change to a weight, a limit, the admitted feature set or the injection rules
+//! is a new schedule under a new identity, activated in one coordinated window.
 //!
 //! # What the metered engine does
 //!
@@ -29,16 +30,16 @@
 //!   before any of its operators run. A backward branch targets the code just
 //!   after `loop`, which is where the loop body's charge sits, so every
 //!   iteration pays.
-//! * **Dynamic charges, before the operation.** `memory.fill/copy/init`,
-//!   `table.fill/copy/init/grow` are charged per 16 bytes/elements of their
-//!   length operand, `memory.grow` per page requested — the charge is injected
+//! * **Dynamic charges, before the operation.** `memory.fill/copy/init` are
+//!   charged per 16 bytes of their length operand, `table.fill/copy/init/grow`
+//!   per element, `memory.grow` per page requested — the charge is injected
 //!   ahead of the operator and traps before it touches memory.
-//! * **Memory and table ceilings** through tunables (256 pages; a provisional
-//!   table bound), and refused at pre-scan when a declared minimum is above it.
+//! * **Memory and table ceilings** through tunables (256 pages; 8,192 elements
+//!   per table), and refused at pre-scan when a declared minimum is above it.
 //! * **Deterministic stack height.** Each function has a static frame cost
 //!   (overhead + params + locals + maximum operand-stack height, from the
 //!   validator). Every call site adds the callee's cost to a stack global
-//!   before the call, traps above [`CostScheduleV1Provisional::max_stack_units`],
+//!   before the call, traps above [`CostScheduleV1::max_stack_units`],
 //!   and subtracts it after the call returns. `call_indirect` charges the
 //!   largest frame in the module; an imported (host) function a fixed cost.
 //!   The limit therefore depends only on the module, never on how large the
@@ -79,22 +80,23 @@ use crate::{Gas, Result, RuntimeError, MAX_MEMORY_PAGES};
 /// is a different identity. Distinct from [`crate::ENGINE_IDENTITY`], which
 /// keeps naming the unmetered engine that runs below the gate.
 ///
-/// PROVISIONAL: the suffix says so, and it must change when the schedule is
-/// frozen.
-pub const METERED_ENGINE_IDENTITY: &str = "wasmer-singlepass-5+sumc-cost-v1-provisional";
+/// Ratified (owner, 2026-12-20). Committed as field 0x2716 while the metering
+/// gate is set.
+pub const METERED_ENGINE_IDENTITY: &str = "wasmer-singlepass-5+sumc-cost-v1";
 
 /// The cost schedule metered execution runs under, and the value the consensus
-/// configuration commits as field 0x2717 (its [`CostScheduleV1Provisional::encode`])
-/// once ratified. PROVISIONAL today: [`CostScheduleV1Provisional::PROVISIONAL`].
-pub const METERED_COST_SCHEDULE: CostScheduleV1Provisional = CostScheduleV1Provisional::PROVISIONAL;
+/// configuration commits as field 0x2717 (its [`CostScheduleV1::encode`]) while
+/// the metering gate is set: the ratified [`CostScheduleV1::V1`].
+pub const METERED_COST_SCHEDULE: CostScheduleV1 = CostScheduleV1::V1;
 
 /// Whether [`METERED_ENGINE_IDENTITY`] and [`METERED_COST_SCHEDULE`] are
 /// ratified. While `false`, no consensus configuration can contain them:
 /// building one with `contract_metering_enabled_from_height` set is refused
 /// before anything is recorded, so a node can neither start nor record a
-/// baseline with them. Ratification is the change that sets the final identity,
-/// the final schedule and this flag together.
-pub const METERING_VALUES_RATIFIED: bool = false;
+/// baseline with them. `true` since the ratification change (#279, owner
+/// 2026-12-20), which set the final identity, schedule and this flag together.
+/// A future schedule that is not yet ratified sets it back to `false`.
+pub const METERING_VALUES_RATIFIED: bool = true;
 
 /// Export names of the globals the middleware adds. A module that already
 /// exports one of these names is refused at compile.
@@ -114,20 +116,30 @@ pub const OUT_OF_GAS_MESSAGE: &str = "out of gas (metered)";
 /// Error text of a deterministic stack-limit failure.
 pub const STACK_LIMIT_MESSAGE: &str = "stack height limit exceeded (metered)";
 
-/// The cost schedule of metering version 1. **PROVISIONAL — not ratified.**
+/// The cost schedule of metering version 1 (`sumc-cost-v1`).
 ///
 /// One struct so the whole schedule is one value: reviewed together, encoded
 /// together ([`Self::encode`]) and committed together. All values are in gas.
+/// The field order is the encoding order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CostScheduleV1Provisional {
+pub struct CostScheduleV1 {
     // ── operators (static, charged per basic block before it runs) ──
-    /// const, local/global access, ALU, compare, branch, load/store, and any
-    /// operator not named below.
+    /// const, local/global access, integer ALU and compare, branch, `select`,
+    /// `ref.*`, `table.get/set/size`, and any operator not named below.
     pub op_default: Gas,
-    /// `call`, `call_indirect`, `br_table`.
+    /// Linear-memory loads and stores of every width (`i32.load` …
+    /// `f64.store`), floats included.
+    pub op_load_store: Gas,
+    /// `call` and `call_indirect`.
     pub op_call: Gas,
-    /// i32/i64 div/rem, f32/f64 div/sqrt/min/max/nearest.
+    /// `br_table`, whatever its number of targets.
+    pub op_br_table: Gas,
+    /// i32/i64 div and rem.
     pub op_heavy: Gas,
+    /// Every f32/f64 operator except load, store, const and reinterpret:
+    /// arithmetic, compare, rounding, min/max, sqrt, conversions to and from
+    /// integers (saturating included), promote and demote.
+    pub op_float: Gas,
     /// `memory.size`.
     pub op_memory_size: Gas,
     /// `memory.grow`, static part.
@@ -136,11 +148,20 @@ pub struct CostScheduleV1Provisional {
     pub memory_grow_per_page: Gas,
     /// bulk memory/table operators, static part.
     pub op_bulk: Gas,
-    /// bulk operators: gas per `bulk_unit` bytes/elements of length, rounded
-    /// up, charged before the operation.
+    /// bulk operators: gas per charged unit of their length, rounded up,
+    /// charged before the operation.
     pub bulk_per_unit: Gas,
-    /// bulk operators: bytes/elements per charged unit.
+    /// Bytes per charged unit of `memory.fill/copy/init`, and per charged unit
+    /// of data-segment bytes at instantiation.
     pub bulk_unit: u64,
+    /// Elements per charged unit of `table.fill/copy/init/grow`, and per
+    /// charged unit of initial table elements and element-segment items at
+    /// instantiation.
+    pub table_unit: u64,
+    // ── calls (charged before anything else in the call) ──
+    /// Base charge of a metered contract call (block execution, views and
+    /// estimates alike). The unmetered engine below the gate keeps its own.
+    pub call_base: Gas,
     // ── host functions (charged before copying) ──
     /// `storage_read` base.
     pub storage_read_base: Gas,
@@ -149,11 +170,11 @@ pub struct CostScheduleV1Provisional {
     /// `storage_read` per value byte, charged before the value is copied into
     /// guest memory.
     pub storage_read_per_value_byte: Gas,
-    /// `storage_write` base (unchanged from the unmetered schedule).
+    /// `storage_write` base.
     pub storage_write_base: Gas,
-    /// `storage_write` per key+value byte (unchanged).
+    /// `storage_write` per key+value byte.
     pub storage_write_per_byte: Gas,
-    /// `storage_remove` (unchanged).
+    /// `storage_remove`, plus `host_copy_per_byte` per key byte.
     pub storage_remove: Gas,
     /// Host copies not priced above (call arguments, `storage_remove` key,
     /// return data), per byte.
@@ -163,9 +184,9 @@ pub struct CostScheduleV1Provisional {
     pub deploy_base: Gas,
     /// Deploy per code byte, charged before compiling.
     pub deploy_per_code_byte: Gas,
-    /// Per data-segment byte (rounded up to `bulk_unit`) at each
-    /// instantiation; initial memory pages are charged at
-    /// `memory_grow_per_page`.
+    /// Per charged unit at each instantiation: data-segment bytes in units of
+    /// `bulk_unit`, table elements and segment items in units of `table_unit`.
+    /// Initial memory pages are charged at `memory_grow_per_page`.
     pub instantiate_per_data_unit: Gas,
     // ── deterministic limits ──
     /// Linear memory ceiling, pages.
@@ -191,7 +212,7 @@ pub struct CostScheduleV1Provisional {
     pub max_value_len: u32,
     /// Longest return value a call may hand back.
     pub max_return_data_len: u32,
-    /// Ceiling on the code one block LOADS: the summed code bytes of every
+    /// Ceiling on the code one block LOADS (D8): the summed loaded size of every
     /// contract the block deploys plus every distinct contract it calls, the
     /// latter measured in the block's parent state. Compilation on a metered
     /// cache miss is outside gas accounting (gas never depends on cache state),
@@ -200,33 +221,40 @@ pub struct CostScheduleV1Provisional {
     /// over-cap block and a proposer leaves out what would not fit. Not a gas
     /// charge.
     pub max_block_loaded_code_bytes: u32,
+    /// Floor on the loaded size of one contract (D8): a contract a block
+    /// deploys or first calls counts as at least this many bytes against
+    /// `max_block_loaded_code_bytes`. A cache miss has a per-module cost of its
+    /// own whatever the module's size, so without a floor many tiny contracts
+    /// could load far more compilation work than their bytes suggest.
+    pub min_loaded_code_bytes: u32,
 }
 
-impl CostScheduleV1Provisional {
-    /// The provisional values, from design note §7.3 ("sumc-cost-v1") where
-    /// it gives one, and labelled guesses where it does not
-    /// (`instantiate_per_data_unit`, `max_table_elements`, the stack units).
-    ///
-    /// **PROVISIONAL. Not ratified, not frozen, not for activation.**
-    pub const PROVISIONAL: Self = Self {
+impl CostScheduleV1 {
+    /// The ratified `sumc-cost-v1` values (#279, owner 2026-12-20).
+    pub const V1: Self = Self {
         op_default: 1,
-        op_call: 2,
+        op_load_store: 2,
+        op_call: 4,
+        op_br_table: 2,
         op_heavy: 4,
+        op_float: 32,
         op_memory_size: 2,
         op_memory_grow: 8,
-        memory_grow_per_page: 4_096,
+        memory_grow_per_page: 6_144,
         op_bulk: 2,
         bulk_per_unit: 1,
         bulk_unit: 16,
-        storage_read_base: 200,
+        table_unit: 1,
+        call_base: 40_000,
+        storage_read_base: 400,
         storage_read_per_key_byte: 1,
         storage_read_per_value_byte: 1,
         storage_write_base: 5_000,
         storage_write_per_byte: 50,
         storage_remove: 500,
         host_copy_per_byte: 1,
-        deploy_base: 10_000,
-        deploy_per_code_byte: 100,
+        deploy_base: 1_000_000,
+        deploy_per_code_byte: 600,
         instantiate_per_data_unit: 1,
         max_memory_pages: MAX_MEMORY_PAGES,
         max_table_elements: 8_192,
@@ -239,6 +267,7 @@ impl CostScheduleV1Provisional {
         max_value_len: 64 * 1024,
         max_return_data_len: 64 * 1024,
         max_block_loaded_code_bytes: 256 * 1024,
+        min_loaded_code_bytes: 512,
     };
 
     /// Gas charged for a deploy of `code_len` bytes, before compiling.
@@ -247,30 +276,48 @@ impl CostScheduleV1Provisional {
             .saturating_add((code_len as Gas).saturating_mul(self.deploy_per_code_byte))
     }
 
-    /// Gas for `n` bytes/elements of bulk work (rounded up to whole units).
+    /// Gas for `n` bytes of bulk memory work (rounded up to whole units).
     pub fn bulk_cost(&self, n: u64) -> Gas {
         n.div_ceil(self.bulk_unit)
             .saturating_mul(self.bulk_per_unit)
     }
 
+    /// Gas for `n` elements of bulk table work (rounded up to whole units).
+    pub fn table_cost(&self, n: u64) -> Gas {
+        n.div_ceil(self.table_unit)
+            .saturating_mul(self.bulk_per_unit)
+    }
+
+    /// What one contract of `code_len` bytes counts against
+    /// `max_block_loaded_code_bytes`: its length, or the floor if larger.
+    pub fn loaded_size(&self, code_len: u64) -> u64 {
+        code_len.max(u64::from(self.min_loaded_code_bytes))
+    }
+
     /// Canonical encoding, what the consensus configuration commits to as
-    /// field 0x2717: `tag_len:u8 ‖ tag ‖ body`. The tag names this layout and
-    /// version; the body is every field, declared order, big-endian.
+    /// field 0x2717: `tag_len:u8 ‖ tag ‖ body`. The tag `sumc-cost-v1` names
+    /// this layout and version; the body is every field in declared order,
+    /// big-endian: 24 × u64 then 12 × u32 (253 bytes in all).
     pub fn encode(&self) -> Vec<u8> {
-        let tag: &[u8] = b"sumc-cost-v1-provisional";
-        let mut out = Vec::with_capacity(1 + tag.len() + 19 * 8 + 11 * 4);
+        let tag: &[u8] = b"sumc-cost-v1";
+        let mut out = Vec::with_capacity(1 + tag.len() + 24 * 8 + 12 * 4);
         out.push(tag.len() as u8);
         out.extend_from_slice(tag);
         for v in [
             self.op_default,
+            self.op_load_store,
             self.op_call,
+            self.op_br_table,
             self.op_heavy,
+            self.op_float,
             self.op_memory_size,
             self.op_memory_grow,
             self.memory_grow_per_page,
             self.op_bulk,
             self.bulk_per_unit,
             self.bulk_unit,
+            self.table_unit,
+            self.call_base,
             self.storage_read_base,
             self.storage_read_per_key_byte,
             self.storage_read_per_value_byte,
@@ -296,6 +343,7 @@ impl CostScheduleV1Provisional {
             self.max_value_len,
             self.max_return_data_len,
             self.max_block_loaded_code_bytes,
+            self.min_loaded_code_bytes,
         ] {
             out.extend_from_slice(&v.to_be_bytes());
         }
@@ -306,10 +354,35 @@ impl CostScheduleV1Provisional {
     pub fn op_cost(&self, op: &Operator<'_>) -> Gas {
         use Operator::*;
         match op {
-            Call { .. } | CallIndirect { .. } | BrTable { .. } => self.op_call,
-            I32DivS | I32DivU | I32RemS | I32RemU | I64DivS | I64DivU | I64RemS | I64RemU
-            | F32Div | F64Div | F32Sqrt | F64Sqrt | F32Min | F32Max | F64Min | F64Max
-            | F32Nearest | F64Nearest => self.op_heavy,
+            Call { .. } | CallIndirect { .. } => self.op_call,
+            BrTable { .. } => self.op_br_table,
+            I32DivS | I32DivU | I32RemS | I32RemU | I64DivS | I64DivU | I64RemS | I64RemU => {
+                self.op_heavy
+            }
+            I32Load { .. }
+            | I64Load { .. }
+            | F32Load { .. }
+            | F64Load { .. }
+            | I32Load8S { .. }
+            | I32Load8U { .. }
+            | I32Load16S { .. }
+            | I32Load16U { .. }
+            | I64Load8S { .. }
+            | I64Load8U { .. }
+            | I64Load16S { .. }
+            | I64Load16U { .. }
+            | I64Load32S { .. }
+            | I64Load32U { .. }
+            | I32Store { .. }
+            | I64Store { .. }
+            | F32Store { .. }
+            | F64Store { .. }
+            | I32Store8 { .. }
+            | I32Store16 { .. }
+            | I64Store8 { .. }
+            | I64Store16 { .. }
+            | I64Store32 { .. } => self.op_load_store,
+            op if is_float_op(op) => self.op_float,
             MemorySize { .. } => self.op_memory_size,
             MemoryGrow { .. } => self.op_memory_grow,
             MemoryFill { .. }
@@ -324,12 +397,88 @@ impl CostScheduleV1Provisional {
     }
 }
 
+/// Whether `op` is in the float class: every f32/f64 operator except load,
+/// store, const and reinterpret.
+fn is_float_op(op: &Operator<'_>) -> bool {
+    use Operator::*;
+    matches!(
+        op,
+        F32Abs
+            | F32Neg
+            | F32Ceil
+            | F32Floor
+            | F32Trunc
+            | F32Nearest
+            | F32Sqrt
+            | F32Add
+            | F32Sub
+            | F32Mul
+            | F32Div
+            | F32Min
+            | F32Max
+            | F32Copysign
+            | F64Abs
+            | F64Neg
+            | F64Ceil
+            | F64Floor
+            | F64Trunc
+            | F64Nearest
+            | F64Sqrt
+            | F64Add
+            | F64Sub
+            | F64Mul
+            | F64Div
+            | F64Min
+            | F64Max
+            | F64Copysign
+            | F32Eq
+            | F32Ne
+            | F32Lt
+            | F32Gt
+            | F32Le
+            | F32Ge
+            | F64Eq
+            | F64Ne
+            | F64Lt
+            | F64Gt
+            | F64Le
+            | F64Ge
+            | I32TruncF32S
+            | I32TruncF32U
+            | I32TruncF64S
+            | I32TruncF64U
+            | I64TruncF32S
+            | I64TruncF32U
+            | I64TruncF64S
+            | I64TruncF64U
+            | I32TruncSatF32S
+            | I32TruncSatF32U
+            | I32TruncSatF64S
+            | I32TruncSatF64U
+            | I64TruncSatF32S
+            | I64TruncSatF32U
+            | I64TruncSatF64S
+            | I64TruncSatF64U
+            | F32ConvertI32S
+            | F32ConvertI32U
+            | F32ConvertI64S
+            | F32ConvertI64U
+            | F32DemoteF64
+            | F64ConvertI32S
+            | F64ConvertI32U
+            | F64ConvertI64S
+            | F64ConvertI64U
+            | F64PromoteF32
+    )
+}
+
 /// The wasm feature set metering v1 admits. MVP plus mutable globals,
 /// saturating float-to-int, sign extension, multi-value, bulk memory and
 /// reference types (current Rust toolchains emit the latter for
 /// `call_indirect`). Refused: SIMD, threads, tail calls, multi-memory,
 /// exceptions, memory64, extended-const, GC, function references, component
-/// model. PROVISIONAL like the schedule.
+/// model. Part of what [`METERED_ENGINE_IDENTITY`] names: changing the set is
+/// a new identity.
 pub fn admitted_features() -> WasmFeatures {
     WasmFeatures::MUTABLE_GLOBAL
         | WasmFeatures::SATURATING_FLOAT_TO_INT
@@ -390,7 +539,7 @@ impl ModulePlan {
     }
 
     /// Gas charged at each instantiation, before it happens.
-    pub fn instantiation_cost(&self, s: &CostScheduleV1Provisional) -> Gas {
+    pub fn instantiation_cost(&self, s: &CostScheduleV1) -> Gas {
         self.initial_pages
             .saturating_mul(s.memory_grow_per_page)
             .saturating_add(
@@ -401,7 +550,7 @@ impl ModulePlan {
             .saturating_add(
                 self.table_elements
                     .saturating_add(self.elem_items)
-                    .div_ceil(s.bulk_unit)
+                    .div_ceil(s.table_unit)
                     .saturating_mul(s.instantiate_per_data_unit),
             )
     }
@@ -413,7 +562,7 @@ fn invalid(msg: impl std::fmt::Display) -> RuntimeError {
 
 /// Validate `code` against [`admitted_features`] and the schedule's limits, and
 /// compute the per-block costs and frame costs the middleware injects.
-pub fn prescan(code: &[u8], s: &CostScheduleV1Provisional) -> Result<ModulePlan> {
+pub fn prescan(code: &[u8], s: &CostScheduleV1) -> Result<ModulePlan> {
     let mut validator = Validator::new_with_features(admitted_features());
     let mut allocs = FuncValidatorAllocations::default();
     let mut import_frames: Vec<u32> = Vec::new();
@@ -572,7 +721,7 @@ struct MeterGlobals {
 #[derive(Debug)]
 struct ConsensusMetering {
     plan: Arc<ModulePlan>,
-    schedule: CostScheduleV1Provisional,
+    schedule: CostScheduleV1,
     globals: Mutex<Option<MeterGlobals>>,
 }
 
@@ -654,7 +803,7 @@ impl ModuleMiddleware for ConsensusMetering {
 #[derive(Debug)]
 struct FunctionMetering {
     plan: Arc<ModulePlan>,
-    schedule: CostScheduleV1Provisional,
+    schedule: CostScheduleV1,
     globals: MeterGlobals,
     func: usize,
     /// Index of the basic block now being fed.
@@ -884,12 +1033,15 @@ impl FunctionMiddleware for FunctionMetering {
             }
             Operator::MemoryFill { .. }
             | Operator::MemoryCopy { .. }
-            | Operator::MemoryInit { .. }
-            | Operator::TableFill { .. }
+            | Operator::MemoryInit { .. } => {
+                state.extend(charge_dynamic(&g, s.bulk_unit, s.bulk_per_unit));
+                state.push_operator(operator);
+            }
+            Operator::TableFill { .. }
             | Operator::TableCopy { .. }
             | Operator::TableInit { .. }
             | Operator::TableGrow { .. } => {
-                state.extend(charge_dynamic(&g, s.bulk_unit, s.bulk_per_unit));
+                state.extend(charge_dynamic(&g, s.table_unit, s.bulk_per_unit));
                 state.push_operator(operator);
             }
             _ => state.push_operator(operator),
@@ -1012,7 +1164,7 @@ pub(crate) struct MeteredModule {
 }
 
 /// Pre-scan and compile `code` under its own metered engine.
-pub(crate) fn compile(code: &[u8], s: &CostScheduleV1Provisional) -> Result<MeteredModule> {
+pub(crate) fn compile(code: &[u8], s: &CostScheduleV1) -> Result<MeteredModule> {
     use wasmer::sys::NativeEngineExt;
 
     let plan = Arc::new(prescan(code, s)?);

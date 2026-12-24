@@ -5,7 +5,7 @@
 use crate::{
     host::HostEnv,
     local_limits::LocalExecutionLimits,
-    metering::{self, CostScheduleV1Provisional, MeteredModule},
+    metering::{self, CostScheduleV1, MeteredModule},
     storage::ContractStorage,
     CallResult, CodeHash, ContractAddress, ContractEvent, ContractMetadata, DeployResult, Gas,
     GasMeter, LogEntry, Result, RuntimeError, MAX_CALL_DEPTH, MAX_CODE_SIZE,
@@ -68,9 +68,9 @@ pub struct ExecutionResult {
 pub enum ExecutionMode {
     /// The original engine ([`crate::ENGINE_IDENTITY`]): gas on host calls only.
     Unmetered,
-    /// Metering v1 under the PROVISIONAL schedule
+    /// Metering v1 under the ratified `sumc-cost-v1` schedule
     /// ([`crate::METERED_ENGINE_IDENTITY`]). See [`crate::metering`].
-    MeteredV1Provisional,
+    MeteredV1,
 }
 
 /// Compiled contract cache
@@ -103,7 +103,7 @@ struct WasmEnv {
 struct MeteredEnv {
     gas: Global,
     reason: Global,
-    schedule: CostScheduleV1Provisional,
+    schedule: CostScheduleV1,
 }
 
 impl WasmEnv {
@@ -176,8 +176,10 @@ pub struct MeteredCacheCapacity {
 }
 
 impl MeteredCacheCapacity {
-    /// PROVISIONAL, like every #279 value: 32 MiB of code, which is 128 blocks
-    /// at the provisional 256 KiB loaded-code cap, and 1024 modules.
+    /// Node-local operator default, never consensus: 32 MiB of code, which is
+    /// 128 blocks at the 256 KiB loaded-code cap, and 1024 modules. To be sized
+    /// from the compiled-memory-per-byte observation on validator-class
+    /// hardware (#279, R-C3).
     pub const DEFAULT: Self = Self {
         max_code_bytes: 32 * 1024 * 1024,
         max_modules: 1024,
@@ -276,8 +278,8 @@ pub struct ContractExecutor {
     /// Node-local and never consensus: it is how compilation work is checked
     /// against a block's loaded-code measure (#279, D8).
     metered_compiled_bytes: AtomicU64,
-    /// The metering v1 schedule. PROVISIONAL.
-    schedule: CostScheduleV1Provisional,
+    /// The metering v1 schedule (`sumc-cost-v1`).
+    schedule: CostScheduleV1,
 }
 
 impl ContractExecutor {
@@ -305,8 +307,8 @@ impl ContractExecutor {
     }
 
     /// The metering v1 schedule this executor applies in
-    /// [`ExecutionMode::MeteredV1Provisional`].
-    pub fn metering_schedule(&self) -> &CostScheduleV1Provisional {
+    /// [`ExecutionMode::MeteredV1`].
+    pub fn metering_schedule(&self) -> &CostScheduleV1 {
         &self.schedule
     }
 
@@ -492,7 +494,7 @@ impl ContractExecutor {
         // budget the init call then continues to spend.
         let precharged = match mode {
             ExecutionMode::Unmetered => None,
-            ExecutionMode::MeteredV1Provisional => {
+            ExecutionMode::MeteredV1 => {
                 let meter = Arc::new(GasMeter::new(ctx.gas_limit));
                 meter.consume(self.schedule.deploy_cost(code.len()))?;
                 Some(meter)
@@ -523,7 +525,7 @@ impl ContractExecutor {
                     ctx, None,
                 )
             }
-            ExecutionMode::MeteredV1Provisional => {
+            ExecutionMode::MeteredV1 => {
                 let compiled = Arc::new(self.compile_metered(&code)?);
                 let old_code = self.storage.get_code(&contract_address)?;
                 self.storage.store_code(&contract_address, &code)?;
@@ -588,7 +590,7 @@ impl ContractExecutor {
                     (gas_meter, result)
                 }
                 Some(gas_meter) => {
-                    debug_assert_eq!(mode, ExecutionMode::MeteredV1Provisional);
+                    debug_assert_eq!(mode, ExecutionMode::MeteredV1);
                     let result = self.call_internal_metered(
                         contract_address,
                         init_method,
@@ -700,7 +702,9 @@ impl ContractExecutor {
             return self.call(contract, method, args, ctx);
         }
         let gas_meter = Arc::new(GasMeter::new(ctx.gas_limit));
-        gas_meter.consume(gas_meter.costs().call_base)?;
+        // The metered call base, from the schedule; the unmetered path keeps
+        // `GasCosts::call_base`.
+        gas_meter.consume(self.schedule.call_base)?;
         let result = match self.call_internal_metered(contract, method, args, ctx, gas_meter, 0) {
             Ok(r) => r,
             Err(e) => {
@@ -889,11 +893,9 @@ impl ContractExecutor {
             .map_or(ctx.gas_limit, |l| ctx.gas_limit.min(l.gas_cap));
         let ctx = ExecutionContext { gas_limit, ..ctx };
         let gas_meter = Arc::new(GasMeter::new(gas_limit));
-        let result = gas_meter
-            .consume(gas_meter.costs().call_base)
-            .and_then(|_| {
-                self.call_internal_metered(contract, method, args, ctx, gas_meter.clone(), 0)
-            });
+        let result = gas_meter.consume(self.schedule.call_base).and_then(|_| {
+            self.call_internal_metered(contract, method, args, ctx, gas_meter.clone(), 0)
+        });
         self.storage.rollback();
         (gas_meter, result)
     }
