@@ -45,7 +45,7 @@
 //! | Q0 | The set in block T's post-state governs T+1 onward; a certificate for height h verifies against `set(h)`. | [`EpochSchedule::governing_epoch`], [`resolve_set`] |
 //! | Q1 | Only a block T where (T+1) mod L = 0 writes `row[(T+1)/L]`. Epoch numbers are absolute: epoch(h) = ⌊h/L⌋. Epoch 0 is the genesis list. A missing row is an error, except for the named exceptions below. | [`EpochSchedule::transition_epoch`], [`stage_transition_row`], [`resolve_set`] |
 //! | Q2 | A set governs blocks only once its transition block e·L − 1 is certified. | [`EpochSchedule::transition_block`], [`require_transition_certified`] |
-//! | Q4 | Eligible: Active, not jailed, self-stake + delegations ≥ `min_validator_stake`. Order by that total descending, then public key ascending; truncate to `max_validators`, which must be ≤ [`EFFECTIVE_VALIDATOR_CAP`] (29,127). A read error fails the block. Below N_min = 5 the previous set carries forward, never the genesis list. | [`select_members`], [`read_candidates`] |
+//! | Q4 | Eligible: Active, not jailed, self-stake + delegations ≥ `min_validator_stake`. Order by that total descending, then typed key id ascending (the 33-byte `key_scheme ‖ key_id`, which for Ed25519 is the public-key order); at most one entry per operator; truncate to `max_validators`, which must be ≤ [`EFFECTIVE_VALIDATOR_CAP`] (29,127). A read error fails the block. Below N_min = 5 the previous set carries forward, never the genesis list. | [`select_members`], [`read_candidates`] |
 //! | Q5 | Rows in the `STATE` family under `vset/` ‖ epoch (u64 big-endian). A database holding legacy rows resynchronizes from genesis. | [`VsetLayout`], [`check_stored_rows`] |
 //!
 //! ## Exceptions to the missing-row rule ([`RowlessEpoch`])
@@ -211,6 +211,9 @@ use crate::validator_set_state::{
 };
 use crate::StorageError;
 
+/// A member's typed key id (#351): what every stored row holds.
+pub use crate::validator_set_record::TypedKeyId;
+
 /// The ratified upper bound on `max_validators` (VS-6 option (a),
 /// 2026-10-21): the most validators the ConsensusConfigV1 field 0x0003 can
 /// encode under its 1 MiB field bound, 4 + 36 · 29,127 = 2^20
@@ -297,6 +300,17 @@ pub enum G5Error {
     StakingRead(StorageError),
     #[error("the previous set is empty; a carried-forward set must have members")]
     EmptyPrevious,
+    #[error(
+        "the staking state yields operator {operator:02x?} twice; a set has at most one entry per \
+         operator"
+    )]
+    DuplicateOperator { operator: [u8; 32] },
+    #[error(
+        "the validator-set row for epoch {epoch} names a member whose key scheme the \
+         configuration does not permit; every configuration this binary loads permits Ed25519 \
+         only"
+    )]
+    SchemeNotPermitted { epoch: u64 },
     #[error("max_validators {configured} is above the effective validator cap {cap}")]
     MaxValidatorsAboveCap { configured: usize, cap: usize },
     #[error("the anchor membership is refused: {0}")]
@@ -438,7 +452,13 @@ where
     }
     let record = read(rows, &VsetLayout, epoch, Presence::Required)?
         .expect("a required read returns a row or an error");
-    Ok(record.members().to_vec())
+    // The configuration in force decides the permitted scheme, and
+    // every configuration this binary loads permits Ed25519 only. The row
+    // codec assigns no other scheme, so this refuses nothing today; it is
+    // where a member of another scheme would be refused.
+    record
+        .ed25519_members()
+        .ok_or(G5Error::SchemeNotPermitted { epoch })
 }
 
 /// Q2: the set for `height` may govern only once its transition block is
@@ -464,6 +484,12 @@ pub fn require_transition_certified(
 }
 
 /// One staking validator as Q4 sees it.
+///
+/// `pubkey` is the 32-byte key of the validator's staking row. It is both the
+/// operator (the row the stake, delegations and status belong to) and, until
+/// the key-source decision (B9-a) gives a validator a separate consensus key,
+/// the Ed25519 key the set names. [`Candidate::operator`] and
+/// [`Candidate::typed_key`] keep the two roles apart in the rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Candidate {
     pub pubkey: [u8; 32],
@@ -476,6 +502,16 @@ pub struct Candidate {
 impl Candidate {
     fn total(&self) -> Balance {
         self.self_stake.saturating_add(self.delegated)
+    }
+
+    /// The operator: the staking row this candidate is.
+    pub fn operator(&self) -> [u8; 32] {
+        self.pubkey
+    }
+
+    /// The typed key id the set would name: scheme 1, the row's Ed25519 key.
+    pub fn typed_key(&self) -> TypedKeyId {
+        TypedKeyId::ed25519(self.pubkey)
     }
 }
 
@@ -504,11 +540,13 @@ impl Selection {
 /// Q4: the members of the next set.
 ///
 /// Eligible: active, not jailed, self-stake + delegations ≥ `min_stake`.
-/// Ordered by that total descending, then public key ascending (so equal
-/// totals have one order on every node), truncated to `max_validators`, which
-/// is refused above [`EFFECTIVE_VALIDATOR_CAP`]. Below `n_min` (ratified: 5)
-/// eligible validators the `previous` set carries forward unchanged. At the
-/// first transition after activation, `previous` is the anchor membership.
+/// Ordered by that total descending, then typed key id ascending (so
+/// equal totals have one order on every node; for Ed25519 keys it is the
+/// public-key order), truncated to `max_validators`, which is refused above
+/// [`EFFECTIVE_VALIDATOR_CAP`]. Candidates naming one operator twice are
+/// refused, never counted twice. Below `n_min` (ratified: 5) eligible
+/// validators the `previous` set carries forward unchanged. At the first
+/// transition after activation, `previous` is the anchor membership.
 pub fn select_members(
     candidates: &[Candidate],
     min_stake: Balance,
@@ -522,12 +560,22 @@ pub fn select_members(
             cap: EFFECTIVE_VALIDATOR_CAP,
         });
     }
+    // At most one entry per operator: a staking read that yields one operator
+    // twice fails the block rather than counting it twice.
+    let mut operators = std::collections::BTreeSet::new();
+    for c in candidates {
+        if !operators.insert(c.operator()) {
+            return Err(G5Error::DuplicateOperator {
+                operator: c.operator(),
+            });
+        }
+    }
     let mut eligible: Vec<&Candidate> = candidates
         .iter()
         .filter(|c| c.active && !c.jailed && c.total() >= min_stake)
         .collect();
     eligible.sort_by(|a, b| match b.total().cmp(&a.total()) {
-        Ordering::Equal => a.pubkey.cmp(&b.pubkey),
+        Ordering::Equal => a.typed_key().cmp(&b.typed_key()),
         other => other,
     });
     eligible.truncate(max_validators);
@@ -540,10 +588,11 @@ pub fn select_members(
             eligible: eligible.len(),
         });
     }
+    // The row codec applies protocol v1's own set rule over typed key ids
+    // (non-empty, no typed key id twice, no shared component key).
+    let typed: Vec<TypedKeyId> = eligible.iter().map(|c| c.typed_key()).collect();
+    ValidatorSetRecord::new(0, typed)?;
     let members: Vec<[u8; 32]> = eligible.iter().map(|c| c.pubkey).collect();
-    // The row codec applies protocol v1's own set rule (non-empty, no
-    // duplicates); a duplicate staking entry is refused rather than counted.
-    ValidatorSetRecord::new(0, members.clone())?;
     Ok(Selection::Selected(members))
 }
 
@@ -587,7 +636,7 @@ pub fn stage_transition_row(
             epoch_length: schedule.epoch_length(),
             first_dynamic_block: schedule.first_dynamic_block(),
         })?;
-    let record = ValidatorSetRecord::new(epoch, members)?;
+    let record = ValidatorSetRecord::from_ed25519(epoch, members)?;
     stage_insert(view, &VsetLayout, &record)?;
     Ok(epoch)
 }
@@ -662,7 +711,7 @@ impl G5Membership {
                 cap: EFFECTIVE_VALIDATOR_CAP,
             });
         }
-        ValidatorSetRecord::new(0, anchor.clone()).map_err(G5Error::Anchor)?;
+        ValidatorSetRecord::from_ed25519(0, anchor.clone()).map_err(G5Error::Anchor)?;
         Ok(Self {
             schedule,
             n_min,

@@ -9,6 +9,8 @@
 //! * the wiring's API (#351): the configuration, the executor's one call per
 //!   block, Q2 before any row is read, the certified height, restart and a
 //!   replacement branch's rows;
+//! * the row format (#351): rows are `SVSRv3`, typed key ids; Q4's
+//!   tie-break is the typed key id order; at most one entry per operator;
 //! * dormancy: only the wiring names the module, and no production path
 //!   constructs its configuration.
 //!
@@ -37,9 +39,9 @@ use sumchain_storage::validator_set_g5::{
     check_restart, check_stored_rows, governing_set, read_candidates, read_candidates_in,
     require_transition_certified, resolve_set, select_members, stage_boundary_row,
     stage_transition_row, BranchRows, Candidate, EpochSchedule, G5Error, G5Membership,
-    RowlessEpoch, Selection, StagedTransition, VsetLayout, EFFECTIVE_VALIDATOR_CAP,
+    RowlessEpoch, Selection, StagedTransition, TypedKeyId, VsetLayout, EFFECTIVE_VALIDATOR_CAP,
 };
-use sumchain_storage::validator_set_record::ValidatorSetRecord;
+use sumchain_storage::validator_set_record::{ValidatorSetRecord, ValidatorSetRecordError};
 use sumchain_storage::validator_set_state::StateError;
 use tempfile::TempDir;
 
@@ -238,7 +240,7 @@ fn q0_a_corrupt_or_foreign_row_is_refused() {
     let s = from_genesis(l);
     let g = genesis();
     // A row stored under epoch 1's key that encodes epoch 2.
-    let foreign = ValidatorSetRecord::new(2, g.clone()).unwrap();
+    let foreign = ValidatorSetRecord::from_ed25519(2, g.clone()).unwrap();
     d.put(cf::STATE, &VsetLayout::row_key(1), &foreign.encode())
         .unwrap();
     assert!(resolve_set(&d, &g, l, &s).is_err());
@@ -346,9 +348,97 @@ fn q4_a_duplicated_staking_entry_is_refused_not_counted_twice() {
         cand(3, 80),
         cand(4, 70),
     ];
+    // At most one entry per operator, refused before any row is built.
     assert!(matches!(
         select_members(&cands, 0, 10, 2, &genesis()),
-        Err(G5Error::Record(_))
+        Err(G5Error::DuplicateOperator { operator }) if operator == key(1)
+    ));
+}
+
+// ── SVSRv3 rows, typed key ids ────────────────────────────────────────────
+
+/// A transition stores an `SVSRv3` row: 18 + 33·n bytes, big-endian, each
+/// member `0x01 ‖ the Ed25519 key`, in Q4's order.
+#[test]
+fn a_transition_stores_an_svsr_v3_row_of_typed_ed25519_ids() {
+    let (d, _t) = db();
+    let l = 4;
+    let s = from_genesis(l);
+    let parent = publish_plain_range(&d, block(Hash::ZERO, 0, 0).hash(), 1, 3);
+    let members: Vec<[u8; 32]> = vec![key(9), key(4), key(6), key(2), key(7)];
+    publish_transition(&d, parent, 3, &s, members.clone()).unwrap();
+    let bytes = d.get(cf::STATE, &VsetLayout::row_key(1)).unwrap().unwrap();
+    let mut want = Vec::new();
+    want.extend_from_slice(b"SVSR");
+    want.extend_from_slice(&3u16.to_be_bytes());
+    want.extend_from_slice(&1u64.to_be_bytes());
+    want.extend_from_slice(&5u32.to_be_bytes());
+    for m in &members {
+        want.push(0x01);
+        want.extend_from_slice(m);
+    }
+    assert_eq!(bytes, want);
+    assert_eq!(bytes.len(), 18 + 33 * 5);
+    // Read back as the Ed25519 keys the header path uses.
+    assert_eq!(resolve_set(&d, &genesis(), 4, &s).unwrap(), members);
+}
+
+/// A version 2 row (raw 32-byte keys) where a row is required is refused by
+/// its version, never read as a set.
+#[test]
+fn a_version_2_row_is_refused_where_a_row_is_required() {
+    let (d, _t) = db();
+    let l = 4;
+    let s = from_genesis(l);
+    let mut v2 = Vec::new();
+    v2.extend_from_slice(b"SVSR");
+    v2.extend_from_slice(&2u16.to_be_bytes());
+    v2.extend_from_slice(&1u64.to_be_bytes());
+    v2.extend_from_slice(&5u32.to_be_bytes());
+    for m in genesis() {
+        v2.extend_from_slice(&m);
+    }
+    d.put(cf::STATE, &VsetLayout::row_key(1), &v2).unwrap();
+    assert!(matches!(
+        resolve_set(&d, &genesis(), l, &s),
+        Err(G5Error::Row(StateError::Record {
+            key: 1,
+            source: ValidatorSetRecordError::UnsupportedVersion { found: 2 }
+        }))
+    ));
+}
+
+/// Q4's tie-break among equal totals is the typed key id order (scheme, then
+/// key id), which for Ed25519 keys is the public-key order.
+#[test]
+fn q4_breaks_ties_by_typed_key_id() {
+    let keys = [0x90u8, 0x10, 0xF0, 0x40, 0x70, 0x01];
+    let cands: Vec<Candidate> = keys.iter().map(|&b| cand(b, 100)).collect();
+    let s = select_members(&cands, 0, 10, RATIFIED_N_MIN, &genesis()).unwrap();
+    let mut typed: Vec<TypedKeyId> = keys.iter().map(|&b| TypedKeyId::ed25519(key(b))).collect();
+    typed.sort();
+    let by_typed: Vec<[u8; 32]> = typed.iter().map(|t| t.ed25519_key().unwrap()).collect();
+    assert_eq!(s.members(), by_typed.as_slice());
+    let mut by_pubkey: Vec<[u8; 32]> = keys.iter().map(|&b| key(b)).collect();
+    by_pubkey.sort();
+    assert_eq!(by_typed, by_pubkey);
+    // The candidate's two roles, today one key.
+    let c = cand(0x33, 1);
+    assert_eq!(c.operator(), key(0x33));
+    assert_eq!(c.typed_key(), TypedKeyId::ed25519(key(0x33)));
+}
+
+/// At most one entry per operator, whatever the duplicate's eligibility: an
+/// ineligible repeat fails the block too.
+#[test]
+fn one_operator_twice_is_refused_even_when_one_entry_is_ineligible() {
+    let mut cands: Vec<Candidate> = (1..=6).map(|b| cand(b, 100)).collect();
+    let mut repeat = cand(3, 100);
+    repeat.active = false;
+    cands.push(repeat);
+    assert!(matches!(
+        select_members(&cands, 0, 10, RATIFIED_N_MIN, &genesis()),
+        Err(G5Error::DuplicateOperator { operator }) if operator == key(3)
     ));
 }
 
@@ -813,7 +903,11 @@ fn q5_any_entry_in_the_legacy_family_is_refused_whatever_its_bytes() {
 
 #[test]
 fn q5_rows_for_rowless_epochs_or_under_a_malformed_key_are_refused() {
-    let row = |e: u64| ValidatorSetRecord::new(e, genesis()).unwrap().encode();
+    let row = |e: u64| {
+        ValidatorSetRecord::from_ed25519(e, genesis())
+            .unwrap()
+            .encode()
+    };
     for (l, a, e, why) in [
         (10, 25, 0, RowlessEpoch::Genesis),
         (10, 25, 1, RowlessEpoch::ActivationAnchor),
@@ -1275,7 +1369,9 @@ fn wiring_restart_checks_the_rows_and_resolves_the_set_after_the_head() {
         Err(G5Error::LegacyEpochSet { .. })
     ));
     let (d, _t) = db();
-    let row = ValidatorSetRecord::new(0, genesis()).unwrap().encode();
+    let row = ValidatorSetRecord::from_ed25519(0, genesis())
+        .unwrap()
+        .encode();
     d.put(cf::STATE, &VsetLayout::row_key(0), &row).unwrap();
     assert!(matches!(
         check_restart(&d, &m, 0),
@@ -1293,7 +1389,9 @@ fn wiring_branch_rows_read_the_branch_layer_over_committed_state() {
     let canonical = smallest_five(31..=36);
     let other: Vec<[u8; 32]> = (51..=55).map(key).collect();
     let row_key = VsetLayout::row_key(1);
-    let other_row = ValidatorSetRecord::new(1, other.clone()).unwrap().encode();
+    let other_row = ValidatorSetRecord::from_ed25519(1, other.clone())
+        .unwrap()
+        .encode();
 
     // No override: committed state.
     let layer = BranchState::new(1 << 20);
