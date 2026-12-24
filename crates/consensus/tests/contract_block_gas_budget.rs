@@ -74,6 +74,9 @@ fn fixture(gate: Option<u64>, budget: Option<u64>) -> Fixture {
     let senders: Vec<KeyPair> = (0..3u8).map(|i| KeyPair::from_bytes([0x50 + i; 32])).collect();
     let mut params = ChainParams::with_contracts_enabled();
     params.contract_metering_enabled_from_height = gate;
+    // D5 (#279): the metering gate is a remediation gate, so peers must
+    // declare their protocol by its height.
+    params.peer_protocol_declaration_required_from_height = gate;
     params.max_block_contract_gas = budget;
     // A valid configuration: the per-transaction ceiling is at most the budget.
     if let Some(b) = budget {

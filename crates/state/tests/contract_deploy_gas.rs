@@ -43,6 +43,9 @@ fn ceiling() -> u64 {
 fn params(gate: Option<u64>, deploy: Option<u64>) -> ChainParams {
     let mut p = ChainParams::with_contracts_enabled();
     p.contract_metering_enabled_from_height = gate;
+    // D5 (#279): the metering gate is a remediation gate, so peers must
+    // declare their protocol by its height.
+    p.peer_protocol_declaration_required_from_height = gate;
     p.max_contract_deploy_gas = deploy;
     p.validate().expect("fixture is a valid configuration");
     p

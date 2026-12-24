@@ -1353,8 +1353,8 @@ fn schema_2_encodes_in_id_order_whatever_the_registration_order() {
     let mut all_set = g2();
     all_set.params.credential_schema_validation_enabled_from_height = Some(5_000);
     all_set.params.contract_error_rollback_enabled_from_height = Some(6_000);
-    // The metering gate cannot be set while its values are provisional, and
-    // the budget is never committed without it (`consensus_config_metering.rs`).
+    // The metering gate and the values it commits are covered in
+    // `consensus_config_metering.rs`; the budget is never committed without it.
     for genesis in [g2(), all_set] {
         let a = ccfg::build_with(&genesis, &SCHEMA_2_RELEASE).unwrap();
         let b = ccfg::build_with(&genesis, policy).unwrap();
@@ -1363,25 +1363,33 @@ fn schema_2_encodes_in_id_order_whatever_the_registration_order() {
     }
 }
 
-/// The metering fields are dormant: the previous release's schema-1 encoding
-/// is unchanged, the gate is refused while its values are unratified whichever
-/// schema the binary writes, and a budget without the gate is never built.
+/// The metering fields are dormant until the gate is set: the previous
+/// release's schema-1 encoding is unchanged, a schema-1 binary cannot hold the
+/// gate, this binary commits the ratified values with it (#279), and a budget
+/// without the gate is never built.
 #[test]
 fn the_contract_metering_fields_are_dormant() {
     assert_eq!(
         ccfg::build_with(&g2(), &PREVIOUS).unwrap().commitment(),
         h(C2)
     );
-    for policy in [&PREVIOUS, &ccfg::PRODUCTION] {
-        let mut g = g2();
-        g.params.contract_metering_enabled_from_height = Some(1_000);
-        let err = ccfg::build_with(&g, policy).unwrap_err().to_string();
-        assert!(
-            err.contains("contract_metering_enabled_from_height"),
-            "{err}"
-        );
-        assert!(err.contains("not ratified"), "{err}");
-    }
+    let mut g = g2();
+    g.params.contract_metering_enabled_from_height = Some(1_000);
+    let err = ccfg::build_with(&g, &PREVIOUS).unwrap_err().to_string();
+    assert!(
+        err.contains("contract_metering_enabled_from_height"),
+        "{err}"
+    );
+    assert!(err.contains("does not record"), "{err}");
+    let c = ccfg::build_with(&g, &ccfg::PRODUCTION).unwrap();
+    assert_eq!(
+        c.get(ccfg::schema::METERED_ENGINE_IDENTITY_ID),
+        Some(&ccfg::Value::Bytes(
+            sumc_runtime::metering::METERED_ENGINE_IDENTITY
+                .as_bytes()
+                .to_vec()
+        ))
+    );
     let mut g = g2();
     g.params.max_block_contract_gas = Some(100_000_000);
     let err = ccfg::build_with(&g, &PREVIOUS).unwrap_err().to_string();

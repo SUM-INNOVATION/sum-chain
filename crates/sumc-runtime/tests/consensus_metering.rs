@@ -1,19 +1,19 @@
-//! #279: metering v1 (PROVISIONAL schedule) in the runtime.
+//! #279: metering v1 (ratified `sumc-cost-v1` schedule) in the runtime.
 //!
 //! Every assertion is on deterministic quantities — gas used, which failure,
 //! which depth — never on time. The unmetered engine is exercised alongside
 //! where the contrast is the point.
 
 use std::sync::Arc;
-use sumc_runtime::metering::{self, prescan, CostScheduleV1Provisional};
+use sumc_runtime::metering::{self, prescan, CostScheduleV1};
 use sumc_runtime::{
     ContractExecutor, ContractStorage, ExecutionContext, ExecutionMode, LocalExecutionLimits,
     MemoryStorage, RuntimeError, ENGINE_IDENTITY, METERED_ENGINE_IDENTITY,
 };
 use sumchain_primitives::Address;
 
-const S: CostScheduleV1Provisional = CostScheduleV1Provisional::PROVISIONAL;
-const M: ExecutionMode = ExecutionMode::MeteredV1Provisional;
+const S: CostScheduleV1 = CostScheduleV1::V1;
+const M: ExecutionMode = ExecutionMode::MeteredV1;
 const U: ExecutionMode = ExecutionMode::Unmetered;
 
 /// Five pages; `alloc` always hands out 196608, which leaves room for a
@@ -116,16 +116,17 @@ fn wat_instantiation() -> u64 {
 }
 
 #[test]
-fn identities_are_distinct_and_the_schedule_is_labelled_provisional() {
+fn identities_are_distinct_and_the_schedule_is_the_ratified_one() {
     assert_eq!(ENGINE_IDENTITY, "wasmer-singlepass-5");
-    assert_ne!(METERED_ENGINE_IDENTITY, ENGINE_IDENTITY);
-    assert!(METERED_ENGINE_IDENTITY.ends_with("provisional"));
-    let tag = b"sumc-cost-v1-provisional";
+    assert_eq!(METERED_ENGINE_IDENTITY, "wasmer-singlepass-5+sumc-cost-v1");
+    assert!(metering::METERING_VALUES_RATIFIED);
+    assert_eq!(metering::METERED_COST_SCHEDULE, CostScheduleV1::V1);
+    let tag = b"sumc-cost-v1";
     let encoded = S.encode();
     assert_eq!(encoded[0] as usize, tag.len());
     assert_eq!(&encoded[1..=tag.len()], tag);
-    assert_eq!(encoded.len(), 1 + tag.len() + 19 * 8 + 11 * 4);
-    assert_eq!(S.encode(), CostScheduleV1Provisional::PROVISIONAL.encode());
+    assert_eq!(encoded.len(), 1 + tag.len() + 24 * 8 + 12 * 4);
+    assert_eq!(encoded.len(), 253);
 }
 
 #[test]
@@ -140,7 +141,8 @@ fn fuel_is_charged_per_basic_block_before_it_runs_and_exactly() {
         .call_with_mode(M, addr, "spin_1000", vec![], ctx(10_000_000))
         .unwrap();
     assert!(r.success, "{:?}", r.error);
-    let call_base = 1_000;
+    let call_base = 40_000;
+    assert_eq!(S.call_base, call_base);
     assert_eq!(
         r.gas_used,
         call_base + wat_instantiation() + 1 + 1_000 * 8 + 1 + 2
@@ -160,11 +162,11 @@ fn a_non_terminating_call_fails_out_of_gas_with_the_whole_budget_spent() {
     let (ex, addr) = deployed(WAT, M);
     for _ in 0..2 {
         let r = ex
-            .call_with_mode(M, addr, "forever", vec![], ctx(50_000))
+            .call_with_mode(M, addr, "forever", vec![], ctx(500_000))
             .unwrap();
         assert!(!r.success);
         assert_eq!(r.error.as_deref(), Some(metering::OUT_OF_GAS_MESSAGE));
-        assert_eq!(r.gas_used, 50_000);
+        assert_eq!(r.gas_used, 500_000);
     }
 }
 
@@ -177,7 +179,7 @@ fn a_non_terminating_init_fails_the_deploy_and_leaves_no_contract() {
             wat::parse_str(FOREVER_INIT).unwrap(),
             "new",
             vec![],
-            ctx(100_000),
+            ctx(3_000_000),
             0,
         )
         .unwrap_err();
@@ -193,7 +195,7 @@ fn a_non_terminating_init_fails_the_deploy_and_leaves_no_contract() {
 fn deploy_is_charged_per_code_byte_before_compiling() {
     let code = wat::parse_str(WAT).unwrap();
     let deploy = S.deploy_cost(code.len());
-    assert_eq!(deploy, 10_000 + 100 * code.len() as u64);
+    assert_eq!(deploy, 1_000_000 + 600 * code.len() as u64);
     // init "new" is one block: [i32.const end] = 2.
     let exact = deploy + wat_instantiation() + 2;
 
@@ -425,7 +427,7 @@ fn a_call_refused_by_a_host_charge_leaves_stored_state_unchanged() {
         .unwrap()
         .gas_used;
     let r = ex
-        .call_with_mode(M, addr, "put", arg(65_536), ctx(30_000))
+        .call_with_mode(M, addr, "put", arg(65_536), ctx(100_000))
         .unwrap();
     assert_eq!(r.error.as_deref(), Some(metering::OUT_OF_GAS_MESSAGE));
     let after = ex
@@ -465,7 +467,7 @@ fn modules_outside_the_admitted_feature_set_are_refused_at_deploy() {
 }
 
 /// Reference types under metering v1: every table and reference operator
-/// compiles and runs; table.grow/fill/copy/init are charged per 16 elements
+/// compiles and runs; table.grow/fill/copy/init are charged per element
 /// before they run; tables are capped at `max_table_elements`.
 const REF_WAT: &str = r#"
 (module
@@ -544,11 +546,12 @@ fn reference_type_operations_are_metered_and_tables_capped() {
     assert_eq!(old, 4);
     let (old, g_over) = grow("grow_ext", cap - 3);
     assert_eq!(old, -1, "one element past the ceiling is refused");
-    // Charged per 16 elements requested, before the operation.
+    // Charged per element requested, before the operation.
     assert_eq!(
         g_over - g_ok,
-        S.bulk_cost(u64::from(cap - 3)) - S.bulk_cost(u64::from(cap - 4))
+        S.table_cost(u64::from(cap - 3)) - S.table_cost(u64::from(cap - 4))
     );
+    assert_eq!(g_over - g_ok, 1);
 
     // A table declared above the ceiling, or more tables than allowed, is
     // refused at deploy.
@@ -598,8 +601,9 @@ fn reference_type_operations_are_metered_and_tables_capped() {
     assert_eq!((plan.table_elements, plan.elem_items), (7, 5));
     assert_eq!(
         plan.instantiation_cost(&S),
-        S.memory_grow_per_page + S.bulk_cost(12) * S.instantiate_per_data_unit
+        S.memory_grow_per_page + S.table_cost(12) * S.instantiate_per_data_unit
     );
+    assert_eq!(plan.instantiation_cost(&S), 6_144 + 12);
 }
 
 // ── views and estimates (the RPC paths) ─────────────────────────────────────
@@ -638,12 +642,12 @@ fn a_metered_estimate_is_what_the_metered_call_charges_and_commits_nothing() {
 fn metered_views_and_estimates_stop_out_of_gas_and_unmetered_ones_are_unchanged() {
     let (ex, addr) = deployed(WAT, M);
     let err = ex
-        .view_with_mode(M, addr, "forever", vec![], ctx(50_000))
+        .view_with_mode(M, addr, "forever", vec![], ctx(500_000))
         .unwrap_err()
         .to_string();
     assert!(err.contains(metering::OUT_OF_GAS_MESSAGE), "{err}");
     let err = ex
-        .estimate_gas_with_mode(M, addr, "forever", vec![], ctx(50_000))
+        .estimate_gas_with_mode(M, addr, "forever", vec![], ctx(500_000))
         .unwrap_err()
         .to_string();
     assert!(err.contains(metering::OUT_OF_GAS_MESSAGE), "{err}");
@@ -681,7 +685,7 @@ fn a_local_executor_runs_metered_views_under_its_gas_cap() {
         )
     };
     // An unbounded request is held to the cap.
-    let err = local(50_000)
+    let err = local(500_000)
         .view_with_mode(M, addr, "forever", vec![], ctx(u64::MAX))
         .unwrap_err()
         .to_string();

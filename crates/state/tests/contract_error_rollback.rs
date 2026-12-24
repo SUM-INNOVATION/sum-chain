@@ -59,6 +59,24 @@ fn signed(kp: &KeyPair, nonce: u64, payload: TxPayload) -> SignedTransaction {
 }
 
 fn deploy_tx(kp: &KeyPair, nonce: u64, init: &str) -> SignedTransaction {
+    deploy_tx_with_gas(kp, nonce, init, 1_000_000)
+}
+
+/// The deploy gas a block at height 1 needs under `params`: a metered deploy
+/// pays 1,000,000 + 600 per code byte (#279), so it declares more there. The
+/// ungated transactions are unchanged, so their outcomes stay byte-identical.
+fn deploy_gas(params: &ChainParams) -> u64 {
+    if params
+        .contract_metering_enabled_from_height
+        .is_some_and(|h| h <= 1)
+    {
+        2_000_000
+    } else {
+        1_000_000
+    }
+}
+
+fn deploy_tx_with_gas(kp: &KeyPair, nonce: u64, init: &str, gas_limit: u64) -> SignedTransaction {
     signed(
         kp,
         nonce,
@@ -67,7 +85,7 @@ fn deploy_tx(kp: &KeyPair, nonce: u64, init: &str) -> SignedTransaction {
             init_method: init.to_string(),
             init_args: vec![],
             value: 0,
-            gas_limit: 1_000_000,
+            gas_limit,
         }),
     )
 }
@@ -174,10 +192,11 @@ fn contract_address() -> Address {
 fn erroring_then_successful_call(params: ChainParams) -> Outcome {
     let (deployer, _) = keys();
     let addr = contract_address();
+    let gas = deploy_gas(&params);
     run(
         params,
         vec![
-            deploy_tx(&deployer, 0, "new"),
+            deploy_tx_with_gas(&deployer, 0, "new", gas),
             call_tx(&deployer, 1, addr, "write_then_bad_return"),
             call_tx(&deployer, 2, addr, "noop"),
         ],
@@ -188,12 +207,13 @@ fn erroring_then_successful_call(params: ChainParams) -> Outcome {
 fn erroring_call_then_deploy(params: ChainParams) -> Outcome {
     let (deployer, _) = keys();
     let addr = contract_address();
+    let gas = deploy_gas(&params);
     run(
         params,
         vec![
-            deploy_tx(&deployer, 0, "new"),
+            deploy_tx_with_gas(&deployer, 0, "new", gas),
             call_tx(&deployer, 1, addr, "write_then_bad_return"),
-            deploy_tx(&deployer, 2, "new"),
+            deploy_tx_with_gas(&deployer, 2, "new", gas),
         ],
     )
 }

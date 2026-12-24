@@ -3,12 +3,12 @@
 //!
 //! * Dormant (gate unset): all four are absent; a record keeps them absent
 //!   through restart and through the schema transition.
-//! * Provisional values: setting the metering gate is refused when the
-//!   configuration is built, so neither start nor an acknowledgement can
-//!   record a provisional engine identity or cost schedule; nothing is written.
-//! * Ratified values (a TEST_ONLY stand-in for the ratification change): the
-//!   identity and schedule are committed as bytes, persist, and bind the
-//!   commitment.
+//! * Ratified values (#279, 2026-12-20): setting the metering gate commits the
+//!   real engine identity `wasmer-singlepass-5+sumc-cost-v1` and the
+//!   `sumc-cost-v1` schedule bytes; a binary that records schema 1 cannot hold
+//!   the gate at all.
+//! * A TEST_ONLY stand-in schedule: a different schedule is a different
+//!   commitment, refused at start as a change that is not a gate.
 
 use std::cell::Cell;
 
@@ -17,19 +17,19 @@ use sumchain_consensus::consensus_config::{
     fields::{FieldSpec, Ty},
     record::{
         acknowledge_schema_transition_with, acknowledge_with, check_at_startup_with,
-        pending_schema_transition_with, read_record_with, RECORD_KEY,
+        pending_schema_transition_with, read_record_with,
     },
     schema::{
         CONTRACT_METERING_GATE_ID, MAX_BLOCK_CONTRACT_GAS_ID, METERED_COST_SCHEDULE_ID,
         METERED_COST_SCHEDULE_TAG_MAX_LEN, METERED_ENGINE_IDENTITY_ID,
         METERED_ENGINE_IDENTITY_MAX_LEN, SCHEMA_2_ADDED,
     },
-    AddedField, ConfigError, ConsensusConfig, Schema, SchemaPolicy, Source, StartupOutcome, Value,
-    SCHEMA_1, SCHEMA_2,
+    AddedField, ConsensusConfig, Schema, SchemaPolicy, Source, StartupOutcome, Value, SCHEMA_1,
+    SCHEMA_2,
 };
 use sumchain_crypto::KeyPair;
 use sumchain_genesis::{ChainParams, Genesis};
-use sumchain_storage::{cf, Database};
+use sumchain_storage::Database;
 use tempfile::TempDir;
 
 const GATE: u16 = CONTRACT_METERING_GATE_ID;
@@ -70,15 +70,6 @@ fn open(dir: &TempDir) -> Database {
     Database::open_default(dir.path()).unwrap()
 }
 
-fn entries(db: &Database) -> Vec<(Vec<u8>, Vec<u8>)> {
-    db.prefix_iter_checked(cf::META, b"consensus_config/")
-        .unwrap()
-        .map(|e| e.unwrap())
-        .take_while(|(k, _)| k.starts_with(b"consensus_config/"))
-        .map(|(k, v)| (k.to_vec(), v.to_vec()))
-        .collect()
-}
-
 fn spec(id: u16) -> &'static FieldSpec {
     &SCHEMA_2_ADDED
         .iter()
@@ -116,21 +107,22 @@ fn the_metering_fields_are_registered_with_exact_types() {
         let added = SCHEMA_2_ADDED.iter().find(|a| a.spec.id == id).unwrap();
         assert_eq!(matches!(added.source, Source::Gate), is_gate, "{name}");
     }
-    assert!(!sumc_runtime::metering::METERING_VALUES_RATIFIED);
+    assert!(sumc_runtime::metering::METERING_VALUES_RATIFIED);
     assert_eq!(
         sumc_runtime::metering::METERED_COST_SCHEDULE,
-        sumc_runtime::metering::CostScheduleV1Provisional::PROVISIONAL
+        sumc_runtime::metering::CostScheduleV1::V1
     );
-    // The compiled values already have the registered shapes
-    // (`schema::check_metering_relations`); only ratification is missing.
+    // The compiled values have the registered shapes
+    // (`schema::check_metering_relations`).
     let identity = sumc_runtime::metering::METERED_ENGINE_IDENTITY.as_bytes();
     assert!(!identity.is_empty() && identity.len() <= METERED_ENGINE_IDENTITY_MAX_LEN);
     assert!(identity.iter().all(|c| (0x21..=0x7e).contains(c)));
     let schedule = sumc_runtime::metering::METERED_COST_SCHEDULE.encode();
     let tag_len = schedule[0] as usize;
     assert!((1..=METERED_COST_SCHEDULE_TAG_MAX_LEN).contains(&tag_len));
-    assert_eq!(&schedule[1..=tag_len], b"sumc-cost-v1-provisional");
-    assert!(schedule.len() > 1 + tag_len);
+    assert_eq!(&schedule[1..=tag_len], b"sumc-cost-v1");
+    assert_eq!(schedule.len(), 253);
+    assert_eq!(identity, b"wasmer-singlepass-5+sumc-cost-v1");
 }
 
 #[test]
@@ -202,57 +194,82 @@ fn the_schema_transition_adds_the_metering_fields_absent() {
     );
 }
 
-// ── provisional values are never accepted ───────────────────────────────────
+// ── the ratified values are committed with the gate ─────────────────────────
 
-fn assert_unratified(err: &ConfigError) {
-    let msg = err.to_string();
-    assert!(matches!(err, ConfigError::Refused(_)), "{msg}");
-    assert!(
-        msg.contains("contract_metering_enabled_from_height"),
-        "{msg}"
+fn assert_ratified(c: &ConsensusConfig, h: u64) {
+    assert_eq!(c.get(GATE), Some(&Value::U64(h)));
+    assert_eq!(
+        c.get(METERED_ENGINE_IDENTITY_ID),
+        Some(&Value::Bytes(b"wasmer-singlepass-5+sumc-cost-v1".to_vec()))
     );
-    assert!(msg.contains("not ratified"), "{msg}");
+    assert_eq!(
+        c.get(METERED_COST_SCHEDULE_ID),
+        Some(&Value::Bytes(
+            sumc_runtime::metering::CostScheduleV1::V1.encode()
+        ))
+    );
 }
 
 #[test]
-fn setting_the_gate_with_provisional_values_refuses_every_build() {
-    for policy in [&ENABLED, &SCHEMA_1_BINARY, &ccfg::PRODUCTION] {
+fn setting_the_gate_commits_the_ratified_identity_and_schedule() {
+    for policy in [&ENABLED, &ccfg::PRODUCTION] {
         for h in [0, 1, 1_000, u64::MAX] {
-            assert_unratified(&ccfg::build_with(&with_gate(h), policy).unwrap_err());
+            assert_ratified(&ccfg::build_with(&with_gate(h), policy).unwrap(), h);
         }
     }
+    // A binary that records schema 1 cannot hold the schema-2 gate at all.
+    let err = ccfg::build_with(&with_gate(1_000), &SCHEMA_1_BINARY)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("contract_metering_enabled_from_height"),
+        "{err}"
+    );
+    assert!(err.contains("does not record"), "{err}");
 }
 
 #[test]
-fn a_fresh_database_records_nothing_when_the_gate_is_set() {
+fn a_record_with_the_gate_persists_and_restarts_unchanged() {
     let dir = TempDir::new().unwrap();
     let db = open(&dir);
-    let err = check_at_startup_with(&db, &with_gate(1_000), 0, &ENABLED).unwrap_err();
-    assert_unratified(&err);
-    assert_eq!(read_record_with(&db, &ENABLED).unwrap(), None);
-    assert!(entries(&db).is_empty(), "nothing persisted");
-    assert_eq!(db.get(cf::META, RECORD_KEY).unwrap(), None);
-}
-
-#[test]
-fn an_existing_record_is_not_moved_by_a_provisional_gate() {
-    let dir = TempDir::new().unwrap();
-    let db = open(&dir);
-    let g = genesis();
+    let g = with_gate(1_000);
     let StartupOutcome::Initialized { commitment, .. } =
         check_at_startup_with(&db, &g, 0, &ENABLED).unwrap()
     else {
         panic!()
     };
-    let before = entries(&db);
+    let r = read_record_with(&db, &ENABLED).unwrap().unwrap();
+    assert_ratified(&r.config, 1_000);
+    assert_eq!(
+        check_at_startup_with(&db, &g, 10, &ENABLED).unwrap(),
+        StartupOutcome::Unchanged { commitment }
+    );
+}
+
+#[test]
+fn scheduling_the_gate_on_an_existing_record_asks_for_an_acknowledgement() {
+    // Setting the gate also moves 0x2716 and 0x2717, which are not gates: the
+    // start refuses and names the acknowledgement; the stopped-node
+    // acknowledgement records the new configuration; the next start is
+    // unchanged.
+    let dir = TempDir::new().unwrap();
+    let db = open(&dir);
+    let StartupOutcome::Initialized {
+        commitment: old, ..
+    } = check_at_startup_with(&db, &genesis(), 0, &ENABLED).unwrap()
+    else {
+        panic!()
+    };
     let set = with_gate(1_000);
-    assert_unratified(&check_at_startup_with(&db, &set, 0, &ENABLED).unwrap_err());
-    // The acknowledgement computes the same configuration and refuses too,
-    // whatever commitment it is told.
-    for new in [commitment, sumchain_primitives::Hash::hash(b"anything")] {
-        assert_unratified(&acknowledge_with(&db, &set, 0, commitment, new, &ENABLED).unwrap_err());
-    }
-    assert_eq!(entries(&db), before, "nothing rewritten");
+    let err = check_at_startup_with(&db, &set, 0, &ENABLED).unwrap_err();
+    assert!(err.to_string().contains("METERED_COST_SCHEDULE"), "{err}");
+    let new = ccfg::build_with(&set, &ENABLED).unwrap().commitment();
+    assert_ne!(new, old);
+    acknowledge_with(&db, &set, 0, old, new, &ENABLED).unwrap();
+    assert_eq!(
+        check_at_startup_with(&db, &set, 0, &ENABLED).unwrap(),
+        StartupOutcome::Unchanged { commitment: new }
+    );
 }
 
 // ── ratified values (TEST_ONLY stand-in for the ratification change) ────────
@@ -274,7 +291,7 @@ fn test_schedule(g: &Genesis) -> Value {
     match g.params.contract_metering_enabled_from_height {
         None => Value::Absent,
         Some(_) => {
-            let mut s = sumc_runtime::metering::CostScheduleV1Provisional::PROVISIONAL;
+            let mut s = sumc_runtime::metering::CostScheduleV1::V1;
             s.op_call += u64::from(SCHEDULE_VARIANT.with(|c| c.get()));
             Value::Bytes(s.encode())
         }
@@ -346,7 +363,7 @@ fn ratified_values_are_committed_persist_and_bind_the_commitment() {
     };
     assert_eq!(
         *schedule,
-        sumc_runtime::metering::CostScheduleV1Provisional::PROVISIONAL.encode()
+        sumc_runtime::metering::CostScheduleV1::V1.encode()
     );
     // The registry is the real one: the bytes decode under the real schema 2,
     // whose value rules they meet.
