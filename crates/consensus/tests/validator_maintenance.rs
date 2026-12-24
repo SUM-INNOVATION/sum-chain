@@ -594,6 +594,164 @@ fn census_every_proposer_computation_goes_through_the_maintenance_rule() {
     }
 }
 
+// ── The deferred exact check completes before adoption ──────────────────────
+
+/// A canonical chain of 1 + 3 blocks, and a longer branch from block 1 that
+/// schedules validator 3's window [10, 14) and whose block 10 is signed by
+/// validator 3 itself: the round-robin proposer over S (10 mod 7), excluded by
+/// the window. Every block passes the pre-unwind membership check; only the
+/// exact check on the reconstructed parent state can refuse block 10.
+fn excluded_proposer_branch() -> (Genesis, Vec<Block>, Vec<Block>, Vec<Block>) {
+    let (g, keys) = genesis(7, Some(1));
+    let mut a = Builder::new(&g, &keys, 0);
+    let mut b = Builder::new(&g, &keys, 1);
+    let prefix = vec![a.produce(Vec::new())];
+    b.follow(&prefix[0]);
+    let canonical = a.produce_n(3);
+    let start = 2 + NOTICE;
+    let mut branch = vec![b.produce(vec![schedule_tx(&keys[3], 0, start, start + MAX_WINDOW, 0)])];
+    branch.extend(b.produce_n(start - 3));
+    branch.push(b.produce_signed(&copy(&keys[3]), Vec::new()));
+    branch.extend(b.produce_n(2));
+    (g, prefix, canonical, branch)
+}
+
+/// The deferred proposer check completes on the
+/// reconstructed parent state before the branch is adopted, and a failure
+/// leaves the current chain intact: head, tip, state root, the stored best
+/// chain and every row, before and after a restart.
+#[tokio::test]
+async fn i1_a_branch_failing_the_deferred_exact_check_is_refused_before_adoption() {
+    arm(None);
+    let (g, prefix, canonical, branch) = excluded_proposer_branch();
+    let x = Node::new(&g);
+    x.import_all(&prefix).await;
+    x.import_all(&canonical).await;
+    let tip = canonical.last().unwrap().clone();
+    let before = rows(&x.db);
+    let e = feed_branch(&x, &branch).await.unwrap_err().to_string();
+    assert!(e.contains("Invalid proposer"), "{e}");
+    let intact = |n: &Node, what: &str| {
+        assert_eq!(
+            n.engine.best_block_hash(),
+            tip.hash(),
+            "{what}: in-memory head"
+        );
+        assert_eq!(n.engine.current_height(), tip.height(), "{what}: height");
+        assert_eq!(
+            n.state.state_root(),
+            tip.header.state_root,
+            "{what}: state root"
+        );
+        assert_eq!(n.head().hash(), tip.hash(), "{what}: stored best chain");
+        assert!(
+            vmnt(&n.db).is_empty(),
+            "{what}: the branch's schedule never landed"
+        );
+        let after = without(rows(&n.db), &archive_keys(&branch));
+        assert!(
+            after == before,
+            "{what}: {}",
+            first_difference(&after, &before)
+        );
+    };
+    intact(&x, "after the refusal");
+    let x = x.restart(&g);
+    intact(&x, "after a restart");
+}
+
+// ── The dormant refusal at import ───────────────────────────────────────────
+
+fn signed_child(parent: &Block, proposer: &KeyPair, txs: Vec<SignedTransaction>) -> Block {
+    let mut blk = Block::new(
+        BlockHeader::new(
+            parent.hash(),
+            parent.height() + 1,
+            parent.header.timestamp + 10,
+            Hash::ZERO,
+            Hash::ZERO,
+            pk(proposer),
+        ),
+        txs,
+    );
+    blk.header.tx_root = blk.compute_tx_root();
+    let s = sign(blk.header.signing_hash().as_bytes(), proposer.private_key());
+    blk.header.set_signature(*s.as_bytes());
+    blk
+}
+
+/// Below the gate (unset, or set above the height) a block
+/// carrying staking operation 11 or 12 is refused at import, from its
+/// rightful proposer, and the chain is unchanged.
+#[tokio::test]
+async fn i3_import_refuses_a_block_carrying_a_dormant_maintenance_operation() {
+    arm(None);
+    for gate in [None, Some(1_000)] {
+        let (g, keys) = genesis(7, gate);
+        let mut b = Builder::new(&g, &keys, 0);
+        let chain = b.produce_n(2);
+        let x = Node::new(&g);
+        x.import_all(&chain).await;
+        let head = x.head();
+        let root = x.state.state_root();
+        for tx in [
+            schedule_tx(&keys[3], 0, 2_000, 2_004, 0),
+            cancel_tx(&keys[3], 0, 0, 2_000),
+        ] {
+            let blk = signed_child(&head, &b.proposer(3), vec![tx]);
+            let e = x.import(&blk).await.unwrap_err().to_string();
+            assert!(
+                e.contains("planned-maintenance operation below its activation height"),
+                "gate {gate:?}: {e}"
+            );
+            assert_eq!(x.head().hash(), head.hash());
+            assert_eq!(x.state.state_root(), root);
+        }
+    }
+}
+
+// ── Projected proposers and the horizon ─────────────────────────────────────
+
+/// The engine projects proposers from the current head
+/// state. Within `projection_horizon` (min(notice, cutoff): 100 ratified, 2
+/// in this test profile) the projection is what consensus later verifies;
+/// beyond it a cancel can still change the schedule, so it is a forecast.
+#[tokio::test]
+async fn i5_the_projection_is_exact_within_the_horizon_and_a_forecast_beyond_it() {
+    arm(None);
+    assert_eq!(vm::projection_horizon(&ChainParams::default()), 100);
+    let (g, keys) = genesis(7, Some(1));
+    let horizon = vm::projection_horizon(&g.params);
+    assert_eq!(horizon, CUTOFF.min(NOTICE));
+    let set = g.validator_pubkeys().unwrap();
+    let mut b = Builder::new(&g, &keys, 0);
+    let mut chain = vec![b.produce(vec![schedule_tx(&keys[3], 0, 9, 13, 0)])];
+    chain.extend(b.produce_n(5)); // head 6; window [9, 13)
+    let x = Node::new(&g);
+    x.import_all(&chain).await;
+    let head = x.head().height();
+    assert_eq!(head, 6);
+    let projected: Vec<[u8; 32]> = (head + 1..=head + 12)
+        .map(|h| x.engine.get_proposer(h))
+        .collect();
+    // Height 7 cancels the window (7 + 2 <= 9): allowed, and past the horizon.
+    let mut rest = vec![b.produce(vec![cancel_tx(&keys[3], 1, 0, 9)])];
+    rest.extend(b.produce_n(11)); // heights 8..=18
+    x.import_all(&rest).await;
+    for d in 0..horizon as usize {
+        assert_eq!(
+            rest[d].header.proposer_pubkey,
+            projected[d],
+            "height {}: within the horizon the projection is the verified proposer",
+            head + 1 + d as u64
+        );
+    }
+    // Height 10: projected with the window (validator 3 excluded), verified
+    // without it (10 mod 7 = 3, validator 3 proposes).
+    assert_ne!(projected[3], set[3]);
+    assert_eq!(rest[3].header.proposer_pubkey, set[3]);
+}
+
 // ── R1: reorg ───────────────────────────────────────────────────────────────
 
 /// A shared block 1, then the canonical side carries validator 3's schedule

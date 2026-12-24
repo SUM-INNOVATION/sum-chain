@@ -987,3 +987,73 @@ fn the_capacity_quorum_is_the_least_count_above_two_thirds_for_every_n() {
     assert_eq!(vm::MIN_ACTIVE_VALIDATORS, 7);
     assert_eq!(vm::RESERVED_FAULT_SLOTS, 1);
 }
+
+// ── The dormant refusal in block validation ─────────────────────────────────
+
+/// A properly signed block at height 1 on a genesis parent, proposed by the
+/// round-robin proposer of height 1 (index 1).
+fn signed_block_at_1(w: &World, txs: Vec<SignedTransaction>) -> (Block, Block) {
+    let parent = Block::genesis(Hash::ZERO, w.set[0], 1);
+    let mut b = Block::new(
+        BlockHeader::new(
+            parent.hash(),
+            1,
+            parent.header.timestamp + 1,
+            Hash::ZERO,
+            Hash::ZERO,
+            w.set[1],
+        ),
+        txs,
+    );
+    b.header.tx_root = b.compute_tx_root();
+    let sig = sign(b.header.signing_hash().as_bytes(), w.keys[1].private_key());
+    b.header.set_signature(*sig.as_bytes());
+    (parent, b)
+}
+
+/// Below the gate a block carrying staking
+/// operation 11 or 12 is invalid in block validation itself, before anything
+/// executes, whatever its payload.
+#[test]
+fn i3_block_validation_refuses_a_dormant_maintenance_operation() {
+    for params in [ChainParams::default(), gate_from(2)] {
+        let w = world(7, params);
+        let check = ProposerCheck::round_robin_over(&w.set);
+        for tx in [
+            w.schedule_tx(0, 0, FEE, w.schedule(0, 10_001, 10_100, 0)),
+            w.cancel_tx(0, 0, FEE, w.cancel(0, 0, 10_001)),
+        ] {
+            let (parent, b) = signed_block_at_1(&w, vec![tx]);
+            let e = w
+                .executor
+                .validate_block(&b, Some(&parent), &check)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.contains(
+                    "planned-maintenance operation below its activation height: transaction 0 \
+                     at height 1"
+                ),
+                "{e}"
+            );
+        }
+        // Positive control: the same block without it is valid.
+        let (parent, b) = signed_block_at_1(&w, Vec::new());
+        w.executor
+            .validate_block(&b, Some(&parent), &check)
+            .expect("an empty block is valid");
+    }
+    // At the gate the operation passes block validation; execution decides the rest.
+    let w = world(7, gate_from(1));
+    let (parent, b) = signed_block_at_1(
+        &w,
+        vec![w.schedule_tx(0, 0, FEE, w.schedule(0, 10_001, 10_100, 0))],
+    );
+    w.executor
+        .validate_block(&b, Some(&parent), &ProposerCheck::round_robin_over(&w.set))
+        .expect("valid at the gate");
+    assert_eq!(
+        vm::check_block_maintenance_ops(&w.params, 1, &b.transactions),
+        Ok(())
+    );
+}
