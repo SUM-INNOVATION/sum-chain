@@ -155,6 +155,17 @@ pub enum StakingOperation {
     // Slashing operations (10)
     /// Submit evidence of misbehavior (double sign or downtime)
     SubmitEvidence = 10,
+    // Planned maintenance (11-12, #248; dormant behind
+    // `validator_maintenance_enabled_from_height`). Appended: every earlier
+    // discriminant keeps its byte value. The serde/bincode encoding is the
+    // VARIANT INDEX (u32 LE), which equals the discriminant only because the
+    // variants are declared in discriminant order; a golden fixture pins it.
+    /// Schedule a maintenance window: `data` is a
+    /// [`crate::validator_maintenance::ValidatorMaintenanceV1`] (63 bytes).
+    ScheduleMaintenance = 11,
+    /// Cancel a pending maintenance window: `data` is a
+    /// [`crate::validator_maintenance::ValidatorMaintenanceCancelV1`] (53 bytes).
+    CancelMaintenance = 12,
 }
 
 impl StakingOperation {
@@ -172,6 +183,8 @@ impl StakingOperation {
             8 => Some(StakingOperation::ClaimDelegationRewards),
             9 => Some(StakingOperation::WithdrawUnbonded),
             10 => Some(StakingOperation::SubmitEvidence),
+            11 => Some(StakingOperation::ScheduleMaintenance),
+            12 => Some(StakingOperation::CancelMaintenance),
             _ => None,
         }
     }
@@ -202,6 +215,18 @@ impl StakingOperation {
     /// Check if this operation is a slashing operation
     pub fn is_slashing(&self) -> bool {
         matches!(self, StakingOperation::SubmitEvidence)
+    }
+
+    /// Check if this operation is a planned-maintenance operation (#248).
+    ///
+    /// Not part of [`Self::requires_validator`], which means "has a
+    /// staking-store `ValidatorInfo`": maintenance authority is membership of
+    /// the consensus validator set, checked by the executor.
+    pub fn is_maintenance(&self) -> bool {
+        matches!(
+            self,
+            StakingOperation::ScheduleMaintenance | StakingOperation::CancelMaintenance
+        )
     }
 }
 
@@ -908,6 +933,21 @@ mod tests {
         assert_eq!(StakingOperation::from_byte(0), Some(StakingOperation::CreateValidator));
         assert_eq!(StakingOperation::from_byte(4), Some(StakingOperation::Unjail));
         assert_eq!(StakingOperation::from_byte(99), None);
+    }
+
+    #[test]
+    fn maintenance_operations_are_appended_at_11_and_12() {
+        assert_eq!(StakingOperation::from_byte(10), Some(StakingOperation::SubmitEvidence));
+        assert_eq!(StakingOperation::from_byte(11), Some(StakingOperation::ScheduleMaintenance));
+        assert_eq!(StakingOperation::from_byte(12), Some(StakingOperation::CancelMaintenance));
+        assert_eq!(StakingOperation::from_byte(13), None);
+        assert_eq!(StakingOperation::ScheduleMaintenance as u8, 11);
+        assert_eq!(StakingOperation::CancelMaintenance as u8, 12);
+        assert!(StakingOperation::ScheduleMaintenance.is_maintenance());
+        assert!(StakingOperation::CancelMaintenance.is_maintenance());
+        assert!(!StakingOperation::SubmitEvidence.is_maintenance());
+        assert!(!StakingOperation::ScheduleMaintenance.requires_validator());
+        assert!(!StakingOperation::CancelMaintenance.requires_validator());
     }
 
     #[test]

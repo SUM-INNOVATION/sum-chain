@@ -108,6 +108,8 @@ pub mod token_ops;
 pub mod transaction;
 #[cfg(feature = "std")]
 pub mod validator_authority;
+#[cfg(feature = "std")]
+pub mod validator_maintenance;
 
 pub use address::{Address, AddressText};
 pub use hash::Hash;
