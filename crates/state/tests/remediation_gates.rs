@@ -272,6 +272,11 @@ const WIRING: &[(&str, &str, &str)] = &[
         "contract_error_rollback_enabled_from_height",
     ),
     (
+        "contract_metering.rs",
+        "metering_activation",
+        "contract_metering_enabled_from_height",
+    ),
+    (
         "messaging_executor.rs",
         "timestamp_units_activation",
         "messaging_timestamp_units_enabled_from_height",
@@ -451,14 +456,14 @@ fn every_remediation_gate_reads_the_field_it_names() {
 /// `messaging_executor.rs`, beside `timestamp_units_activation`: three
 /// `messaging_` fields in one file, and the pairing is what keeps them apart.
 #[test]
-fn the_fifty_two_gates_are_fifty_two_distinct_fields() {
+fn the_fifty_three_gates_are_fifty_three_distinct_fields() {
     let fields: BTreeSet<&str> = WIRING.iter().map(|(_, _, f)| *f).collect();
     assert_eq!(
         fields.len(),
-        52,
-        "expected fifty-two distinct fields: {fields:?}"
+        53,
+        "expected fifty-three distinct fields: {fields:?}"
     );
-    assert_eq!(WIRING.len(), 52, "expected fifty-two accessors");
+    assert_eq!(WIRING.len(), 53, "expected fifty-three accessors");
 }
 
 /// Wiring a gate is not opening it: the release configuration is unchanged.
@@ -649,6 +654,10 @@ fn every_remediation_gate_is_dormant_by_default() {
             p.contract_error_rollback_enabled_from_height,
         ),
         (
+            "contract_metering_enabled_from_height",
+            p.contract_metering_enabled_from_height,
+        ),
+        (
             "messaging_timestamp_units_enabled_from_height",
             p.messaging_timestamp_units_enabled_from_height,
         ),
@@ -804,5 +813,5 @@ fn the_genesis_gate_list_matches_the_accessor_table() {
     // such branches lost three attributes, three doc blocks and two
     // activation_heights entries, and left this list at 20 against a table of
     // 28, all of which compiled.
-    assert_eq!(in_genesis.len(), 52);
+    assert_eq!(in_genesis.len(), 53);
 }

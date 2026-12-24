@@ -3192,12 +3192,12 @@ pub struct ChainParams {
     /// [`Self::contract_error_rollback_enabled_from_height`] at and above it,
     /// whether or not that gate is set.
     ///
-    /// **The engine identity and cost schedule behind it are PROVISIONAL**
-    /// (`sumc_runtime::metering::METERING_VALUES_RATIFIED` is false). While
-    /// they are, a consensus configuration that sets this height cannot be
-    /// built: node start and the acknowledgements refuse before anything is
-    /// recorded. They are ratified and frozen under a non-provisional identity
-    /// before this is ever set.
+    /// The engine identity (`wasmer-singlepass-5+sumc-cost-v1`) and cost
+    /// schedule (`sumc-cost-v1`) behind it are ratified (#279, owner
+    /// 2026-12-20; `sumc_runtime::metering::METERING_VALUES_RATIFIED`). Setting
+    /// this height commits both as consensus-configuration fields `0x2716` and
+    /// `0x2717`. It is a remediation gate (`REMEDIATION_GATES`), so
+    /// `peer_protocol_declaration_required_from_height` must be at or below it.
     ///
     /// Production-safe default `None`, which is what an absent field resolves
     /// to and what every genesis written before this gate existed carries.
@@ -3221,8 +3221,8 @@ pub struct ChainParams {
     /// checked arithmetic: an overflowing sum is over budget.
     ///
     /// `None` is no block limit (each transaction is still bounded by
-    /// `max_contract_gas`). PROVISIONAL: no value is chosen; the design note's
-    /// range is a recommendation awaiting measurement on production hardware.
+    /// `max_contract_gas`). Ratified activation value (#279, D2): 100,000,000,
+    /// set in the activation genesis edit together with the gate.
     #[serde(default)]
     pub max_block_contract_gas: Option<u64>,
 
@@ -3234,20 +3234,17 @@ pub struct ChainParams {
     /// the bound a deploy may declare. Calls, views and estimates stay bounded
     /// by `max_contract_gas`.
     ///
-    /// PROPOSED behaviour, not ratified: the ceiling bounds the WHOLE deploy,
+    /// Ratified behaviour (#279, D3): the ceiling bounds the WHOLE deploy,
     /// meaning validation, compilation, instantiation and the init call, from
-    /// one budget. The alternative, an init call held to the call budget
-    /// (`max_contract_gas`), needs a change to the metered engine. Which of the
-    /// two applies is decided with the metering values, before the gate is set.
+    /// one budget.
     ///
     /// `None`, and every height below the gate, keep the bound a deploy has
     /// today: `max_contract_gas`. Set, it requires the gate, must be at least
     /// `max_contract_gas`, and a set `max_block_contract_gas` must be at least
     /// it, so any admissible deploy fits an otherwise empty block.
     ///
-    /// PROVISIONAL: no value is chosen, and no figure in a design note or
-    /// review is ratified by this field. It is set with the ratified metering
-    /// values, never before.
+    /// Ratified activation value (#279, D2): 80,000,000, set in the activation
+    /// genesis edit together with the gate. It admits about 128 KiB of code.
     #[serde(default)]
     pub max_contract_deploy_gas: Option<u64>,
 
@@ -4579,7 +4576,7 @@ impl ChainParams {
     }
 }
 
-/// The fifty-two remediation gates, by field name.
+/// The fifty-three remediation gates, by field name.
 ///
 /// The count in this sentence has been wrong twice, both times because a wave
 /// added gates and nothing checked the prose. It is checked now:
@@ -4658,6 +4655,7 @@ pub const REMEDIATION_GATES: &[&str] = &[
     "staking_submit_evidence_unsupported_enabled_from_height",
     "messaging_sponsored_envelope_verification_enabled_from_height",
     "messaging_fee_nonce_accounting_enabled_from_height",
+    "contract_metering_enabled_from_height",
 ];
 
 /// What changed between the activation parameters a database was last started

@@ -27,15 +27,24 @@ use sumchain_genesis::ChainParams;
 use sumchain_primitives::{Address, SignedTransaction, TxInner, TxPayload};
 use sumchain_storage::Database;
 
+/// The height from which contracts run on the metered engine, if scheduled.
+/// A remediation gate (`sumchain_genesis::REMEDIATION_GATES`): a node built
+/// before metering cannot reproduce it, so peers must declare their protocol
+/// at or below this height.
+#[inline]
+fn metering_activation(params: &ChainParams) -> Option<u64> {
+    params.contract_metering_enabled_from_height
+}
+
 /// Whether contracts at `height` run on the metered engine.
 pub fn contract_metering_gate_open(params: &ChainParams, height: u64) -> bool {
-    matches!(params.contract_metering_enabled_from_height, Some(h) if height >= h)
+    matches!(metering_activation(params), Some(h) if height >= h)
 }
 
 /// The engine a contract deploy or call at `height` runs on.
 pub fn contract_execution_mode(params: &ChainParams, height: u64) -> ExecutionMode {
     if contract_metering_gate_open(params, height) {
-        ExecutionMode::MeteredV1Provisional
+        ExecutionMode::MeteredV1
     } else {
         ExecutionMode::Unmetered
     }
@@ -151,9 +160,12 @@ pub fn block_loaded_code_cap(params: &ChainParams, height: u64) -> Option<u64> {
 
 /// What one transaction makes a block load, given the contracts the block
 /// already counted: a deploy's code length, or the parent-state code length of
-/// a call's target the first time the block calls it. A call to a contract that
-/// does not exist in the parent state (deployed earlier in the same block, or
-/// nowhere) adds nothing: a same-block deploy was counted when deployed.
+/// a call's target the first time the block calls it, each raised to the
+/// schedule's `min_loaded_code_bytes` floor (a cache miss costs a per-module
+/// amount whatever the module's size). A call to a contract that does not
+/// exist in the parent state (deployed earlier in the same block, or nowhere)
+/// adds nothing: a same-block deploy was counted when deployed, and a missing
+/// contract compiles nothing.
 fn loaded_by<F>(
     tx: &SignedTransaction,
     seen: &HashSet<Address>,
@@ -165,12 +177,13 @@ where
     let TxInner::V2(v2) = tx.inner() else {
         return Ok(None);
     };
+    let schedule = &metering::METERED_COST_SCHEDULE;
     match &v2.payload {
-        TxPayload::ContractDeploy(d) => Ok(Some((None, d.code.len() as u64))),
+        TxPayload::ContractDeploy(d) => Ok(Some((None, schedule.loaded_size(d.code.len() as u64)))),
         TxPayload::ContractCall(c) if seen.contains(&c.contract) => Ok(Some((None, 0))),
         TxPayload::ContractCall(c) => Ok(Some((
             Some(c.contract),
-            code_len(&c.contract)?.unwrap_or(0),
+            code_len(&c.contract)?.map_or(0, |len| schedule.loaded_size(len)),
         ))),
         _ => Ok(None),
     }

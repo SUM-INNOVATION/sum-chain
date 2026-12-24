@@ -1,6 +1,6 @@
 //! #279: the contract-metering genesis fields default to `None`, which is also
 //! what every genesis written before they existed resolves to. The gate is an
-//! activation gate and is not (yet) a remediation gate. Budget validation is in
+//! activation gate and a remediation gate (D5, #279). Budget validation is in
 //! `contract_block_gas_budget.rs`.
 
 use std::collections::HashMap;
@@ -43,7 +43,7 @@ fn both_fields_default_to_none_and_an_older_genesis_resolves_to_none() {
 }
 
 #[test]
-fn the_gate_is_an_activation_gate_and_not_yet_a_remediation_gate() {
+fn the_gate_is_an_activation_gate_and_a_remediation_gate() {
     let gates = ChainParams::default().activation_heights();
     assert_eq!(
         gates
@@ -52,6 +52,8 @@ fn the_gate_is_an_activation_gate_and_not_yet_a_remediation_gate() {
             .count(),
         1
     );
-    assert!(!REMEDIATION_GATES.contains(&"contract_metering_enabled_from_height"));
+    // D5 (#279, ratified 2026-12-20): a node built before metering cannot
+    // reproduce it, so peers must declare their protocol by its height.
+    assert!(REMEDIATION_GATES.contains(&"contract_metering_enabled_from_height"));
     assert!(!gates.iter().any(|(n, _)| *n == "max_block_contract_gas"));
 }
