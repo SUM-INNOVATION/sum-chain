@@ -41,7 +41,9 @@ fn anchor() -> Vec<[u8; 32]> {
     vec![[1u8; 32], [2u8; 32]]
 }
 
-/// A synthetic configuration: minimum stake 1, at most five members.
+/// A synthetic configuration: minimum stake 1, at most five members, and
+/// certified finality taken to be active from height 0 (the test stand-in
+/// for an applied manifest; G2-d).
 fn membership(l: u64, a: u64) -> Arc<G5Membership> {
     Arc::new(
         G5Membership::new(
@@ -51,7 +53,8 @@ fn membership(l: u64, a: u64) -> Arc<G5Membership> {
             1,
             anchor(),
         )
-        .unwrap(),
+        .unwrap()
+        .with_certified_finality_from(0),
     )
 }
 

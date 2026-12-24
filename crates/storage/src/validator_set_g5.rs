@@ -12,17 +12,25 @@
 //!
 //! **Wired, and dormant (#351).** Every use of these rules outside this module
 //! goes through one configuration, [`G5Membership`], and no production path
-//! constructs one:
+//! has one:
 //! * `sumchain-state`'s `BlockExecutor` holds an optional [`G5Membership`],
 //!   `None` unless `BlockExecutor::with_dormant_membership` is called.
-//! * `sumchain-consensus`'s `PoAEngine::new_with_dormant_membership` is the
-//!   only constructor that calls it. `PoAEngine::new`, the constructor every
-//!   production path uses, passes `None`.
+//! * `sumchain-consensus`'s `PoAEngine` calls it, and builds the
+//!   configuration, iff its genesis carries the membership surface
+//!   (`ChainParams::membership`). Every genesis document load
+//!   refuses the surface (dormant, unallocated), so every production engine
+//!   runs without one.
 //! * With `None`, execution, header validation, the proposer, restart, reorg
 //!   and rollback are what they were before the wiring: no `vset/` row is
 //!   written or read, and [`check_stored_rows`] does not run.
+//! * With one, the rules govern no height at or above the activation height
+//!   unless certified finality is active at or below it (G2-d,
+//!   [`G5Membership::require_certified_finality`]). This binary can apply no
+//!   manifest, so it halts before the activation height; tests stand in for
+//!   the manifest.
 //! * `tests/validator_set_g5.rs` fails if another production file names this
-//!   module or a production source calls either dormant constructor, and
+//!   module, if a production source builds the configuration other than from
+//!   the surface, or names the test stand-in, and
 //!   `tests/validator_set_record_dormant.rs` fails if anything else names the
 //!   row codec or the state seam.
 //!
@@ -36,7 +44,8 @@
 //!
 //! # The ratified rules
 //!
-//! L is `staking.epoch_length` > 0. A is the activation height, the first
+//! L > 0 is the configuration's own epoch length (the membership surface's,
+//! never `staking.epoch_length`, which stays 0). A is the activation height, the first
 //! height these rules govern (A = 0 is "from genesis"). F = max(A, 1) is the
 //! first block executed under them. E_a = ⌊F / L⌋ is the *anchor epoch*.
 //!
@@ -87,9 +96,9 @@
 //! the list itself. The `genesis` argument of [`resolve_set`], the anchor
 //! `previous` of [`select_members`] and the anchor of [`G5Membership::new`]
 //! must be exactly that list. The wiring takes it from there:
-//! `PoAEngine::new_with_dormant_membership` reads field 0x0003 of the node's
-//! verified ConsensusConfig record and refuses a record that is missing or
-//! that differs from the genesis list the engine runs.
+//! the engine's constructor reads field 0x0003 of the node's verified
+//! ConsensusConfig record and refuses a record that is missing or that
+//! differs from the genesis list the engine runs.
 //!
 //! **Assumption.** Static membership does not change before activation. If it
 //! ever could, this anchor would have to be revisited.
@@ -175,11 +184,11 @@
 //!   `max_validators`.
 //!   N_min is a parameter too. The ratified value, 5, is
 //!   `pool_topology::PRODUCT_MINIMUM` in `sumchain-genesis`, which this crate
-//!   cannot name. The engine's dormant constructor passes it.
-//! * **Activation, heights and gates.** None. Protocol v1 still refuses
-//!   `staking.epoch_length != 0`; a configuration carries its own epoch
-//!   length. Lifting that refusal behind an activation gate needs #352's
-//!   allocation and values.
+//!   cannot name. The engine's constructor passes it.
+//! * **Activation, heights and gates.** None chosen. The gate is the genesis
+//!   membership surface, refused at every genesis load until #352
+//!   allocates it and values exist. `staking.epoch_length != 0` stays refused
+//!   for good: a configuration carries its own epoch length.
 //! * **Q3-commit.** Rows stay uncommitted application state (#313, D2). Folding
 //!   a set digest into the state root is a separate, gated decision.
 //! * **Committed reads.** [`read_candidates`] reads committed state through a
@@ -253,7 +262,7 @@ impl ValidatorSetLayout for VsetLayout {
 /// Why a G5 step refused.
 #[derive(Debug, thiserror::Error)]
 pub enum G5Error {
-    #[error("staking.epoch_length is 0: protocol v1 static membership, no transitions")]
+    #[error("the membership epoch length is 0: no schedule, no transitions")]
     StaticMembership,
     #[error(
         "block {height} is not a transition block for epoch length {epoch_length} (first dynamic \
@@ -313,6 +322,17 @@ pub enum G5Error {
     SchemeNotPermitted { epoch: u64 },
     #[error("max_validators {configured} is above the effective validator cap {cap}")]
     MaxValidatorsAboveCap { configured: usize, cap: usize },
+    #[error(
+        "height {height} is at or above the membership activation height {activation}, and \
+         certified finality is not active at or below it (active from {certified_finality_from:?}); \
+         dynamic membership needs certified finality first (G2-d): halting before the \
+         activation height"
+    )]
+    CertifiedFinalityNotActive {
+        height: BlockHeight,
+        activation: BlockHeight,
+        certified_finality_from: Option<BlockHeight>,
+    },
     #[error("the anchor membership is refused: {0}")]
     Anchor(ValidatorSetRecordError),
     #[error(
@@ -338,8 +358,9 @@ pub enum RowlessEpoch {
 
 /// When the rules apply: epoch length L > 0 and activation height A.
 ///
-/// Both are the caller's values (a #268 upgrade would select them); the
-/// ratification chose neither, and nothing here does. Protocol v1 static membership has no schedule:
+/// Both are the caller's values (the membership surface's, which an
+/// allocated, coordinated upgrade would select); the ratification chose
+/// neither, and nothing here does. Protocol v1 static membership has no schedule:
 /// [`EpochSchedule::new`] refuses L = 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EpochSchedule {
@@ -691,6 +712,9 @@ pub struct G5Membership {
     max_validators: usize,
     min_stake: Balance,
     anchor: Vec<[u8; 32]>,
+    /// The height from which certified finality is active, if it is (G2-d).
+    /// `None` unless [`G5Membership::with_certified_finality_from`] sets it.
+    certified_finality_from: Option<BlockHeight>,
 }
 
 impl G5Membership {
@@ -718,7 +742,43 @@ impl G5Membership {
             max_validators,
             min_stake,
             anchor,
+            certified_finality_from: None,
         })
+    }
+
+    /// This configuration, with certified finality active from `height`.
+    ///
+    /// That height is set by an applied sequence-1 manifest,
+    /// which this binary cannot apply; only tests call this, as the stand-in
+    /// for it. Without it every height at or above the activation height is
+    /// refused ([`Self::require_certified_finality`]).
+    pub fn with_certified_finality_from(mut self, height: BlockHeight) -> Self {
+        self.certified_finality_from = Some(height);
+        self
+    }
+
+    /// The height from which certified finality is active, if it is.
+    pub fn certified_finality_from(&self) -> Option<BlockHeight> {
+        self.certified_finality_from
+    }
+
+    /// G2-d and the #351 engine check:
+    /// the rules may govern `height` at or above the activation height A
+    /// only if certified finality is active at or below A. Below A nothing is
+    /// required (the anchor governs). Otherwise the engine halts before A.
+    pub fn require_certified_finality(&self, height: BlockHeight) -> Result<(), G5Error> {
+        let activation = self.schedule.activation();
+        if height < activation {
+            return Ok(());
+        }
+        match self.certified_finality_from {
+            Some(from) if from <= activation => Ok(()),
+            certified_finality_from => Err(G5Error::CertifiedFinalityNotActive {
+                height,
+                activation,
+                certified_finality_from,
+            }),
+        }
     }
 
     pub fn schedule(&self) -> &EpochSchedule {
@@ -820,6 +880,7 @@ pub fn stage_boundary_row(
     height: BlockHeight,
     membership: &G5Membership,
 ) -> Result<Option<StagedTransition>, G5Error> {
+    membership.require_certified_finality(height)?;
     if membership.schedule.transition_epoch(height)?.is_none() {
         return Ok(None);
     }
@@ -844,7 +905,8 @@ pub fn stage_boundary_row(
 /// Q0 + Q2: the set that validates block `height`, read from `rows`, the rows
 /// of the block's parent's ancestry.
 ///
-/// Q2 is checked first: a set whose transition block is not at or below
+/// G2-d is checked first ([`G5Membership::require_certified_finality`]), then
+/// Q2: a set whose transition block is not at or below
 /// `certified` does not govern, and the block cannot be validated or proposed
 /// yet. `certified` is the highest certified height on the parent's ancestry
 /// (module docs: the guard's certified height, capped at the fork point).
@@ -857,6 +919,7 @@ pub fn governing_set<S>(
 where
     S: RowSource + ?Sized,
 {
+    membership.require_certified_finality(height)?;
     require_transition_certified(height, &membership.schedule, certified)?;
     resolve_set(rows, &membership.anchor, height, &membership.schedule)
 }
@@ -870,6 +933,9 @@ pub fn check_restart(
     head_height: BlockHeight,
 ) -> Result<Vec<[u8; 32]>, G5Error> {
     check_stored_rows(db, &membership.schedule)?;
+    // A head at or above A without certified finality active at or below A
+    // was accepted against G2-d. A head below A starts, and halts before A.
+    membership.require_certified_finality(head_height)?;
     let next = head_height.checked_add(1).ok_or(G5Error::HeightOverflow {
         height: head_height,
     })?;

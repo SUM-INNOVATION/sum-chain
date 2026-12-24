@@ -295,7 +295,7 @@ async fn a_missing_schedule_checks_nothing_and_nothing_is_written() {
         (
             "an epoch length of 0",
             &["--epoch-length", "0", "--activation-height", "1000"],
-            "the schedule is refused (staking.epoch_length is 0",
+            "the schedule is refused (the membership epoch length is 0",
         ),
     ];
     for (what, args, reason) in cases {

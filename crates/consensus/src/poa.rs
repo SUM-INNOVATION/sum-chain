@@ -18,17 +18,12 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use sumchain_crypto::{sign, KeyPair};
 use sumchain_genesis::{ChainParams, Genesis};
-use sumchain_primitives::{
-    Block, BlockHeader, BlockHeight, Hash, SignedTransaction, Timestamp,
-    ValidatorSet, ValidatorSetEntry, ValidatorStatus,
-};
+use sumchain_primitives::{Block, BlockHeader, BlockHeight, Hash, SignedTransaction, Timestamp};
 use sumchain_state::reorg_undo::ActivatedJournal;
 use sumchain_state::{BlockExecutor, Mempool, StateManager};
 use sumchain_storage::journal::ActivationSource;
 use sumchain_storage::subsystem_journal::SubsystemGates;
-use sumchain_storage::{
-    BlockStore, Database, DelegationStore, StakingStore, TxStore, ValidatorSetStore,
-};
+use sumchain_storage::{BlockStore, Database, TxStore, ValidatorSetStore};
 use tokio::sync::broadcast;
 use tokio::time::interval;
 use tracing::{debug, info, warn};
@@ -38,7 +33,7 @@ use crate::engine::{
     ConsensusEngine, ConsensusEvent, ConsensusQuery, FinalityMechanism, ForkChoice,
     LongestChainForkChoice,
 };
-use crate::membership::{DormantMembershipRules, G5Membership};
+use crate::membership::G5Membership;
 use crate::reorg::plan_reorg_within_undo_history;
 use crate::{ConsensusError, Result};
 
@@ -155,10 +150,8 @@ pub struct PoAEngine {
     mempool: Arc<Mempool>,
     /// Chain parameters
     params: ChainParams,
-    /// Genesis validator public keys (fallback when no staking)
+    /// Genesis validator public keys: protocol v1's static membership.
     genesis_validators: Vec<[u8; 32]>,
-    /// Current active validator set (dynamic, updated at epoch boundaries)
-    active_validator_set: RwLock<Option<ValidatorSet>>,
     /// This node's validator key (if validator)
     validator_key: Option<KeyPair>,
     /// Current best block
@@ -202,9 +195,9 @@ pub struct PoAEngine {
     halted: RwLock<Option<String>>,
     /// Local bounds on one chain switch (#269). Consensus-neutral.
     branch_limits: RwLock<BranchLimits>,
-    /// The dormant G5 validator-set wiring (#351). `None` from [`Self::new`],
-    /// the constructor every production path uses; `Some` only from
-    /// [`Self::new_with_dormant_membership`], which no production path calls.
+    /// The G5 validator-set wiring (#351). `Some` iff the genesis carries
+    /// the membership surface, which every genesis document load
+    /// refuses (dormant, unallocated); so `None` on every production path.
     /// With `None` membership is the static genesis list, exactly as before.
     membership: Option<Arc<G5Membership>>,
 }
@@ -235,7 +228,15 @@ pub fn check_protocol_v1(genesis: &Genesis) -> Result<()> {
 }
 
 impl PoAEngine {
-    /// Create a new PoA consensus engine
+    /// Create a new PoA consensus engine.
+    ///
+    /// Membership is the static genesis list unless the genesis carries the
+    /// G5 membership surface (#351). Every genesis document load refuses
+    /// the surface (dormant, unallocated), so on every production path this
+    /// engine runs static membership, exactly as before. With the surface,
+    /// the G5 rules govern from its activation height A only once certified
+    /// finality is active at or below A (G2-d). This binary can apply no
+    /// manifest, so it never is: the engine halts before A.
     pub fn new(
         db: Arc<Database>,
         state: Arc<StateManager>,
@@ -246,41 +247,29 @@ impl PoAEngine {
         Self::construct(db, state, mempool, genesis, validator_key, None)
     }
 
-    /// An engine under the dormant G5 validator-set wiring (#351).
+    /// TEST STAND-IN for an applied sequence-1 manifest (D2): [`Self::new`],
+    /// with certified finality taken to be active from `certified_finality_from`.
     ///
-    /// Test-only in effect: no production path calls it, and
-    /// `crates/storage/tests/validator_set_g5.rs` fails if one does. Protocol
-    /// v1's refusals still apply first (`staking.epoch_length != 0` among
-    /// them); `rules` carries its own epoch length. Then, before the engine
-    /// exists, the anchor membership is taken from this database's
-    /// ConsensusConfig record (field 0x0003) and the stored validator-set rows
-    /// are checked. See [`crate::membership`].
-    pub fn new_with_dormant_membership(
+    /// This binary cannot apply a manifest, so nothing else can make the G5
+    /// rules govern a height. Tests use this to run them; no production path
+    /// calls it (`crates/storage/tests/validator_set_g5.rs` fails if one does).
+    /// It changes nothing without the membership surface.
+    pub fn new_assuming_certified_finality_from(
         db: Arc<Database>,
         state: Arc<StateManager>,
         mempool: Arc<Mempool>,
         genesis: &Genesis,
         validator_key: Option<KeyPair>,
-        rules: DormantMembershipRules,
+        certified_finality_from: BlockHeight,
     ) -> Result<Self> {
-        let genesis_validators = genesis
-            .validator_pubkeys()
-            .map_err(|e| ConsensusError::Genesis(e.to_string()))?;
-        check_protocol_v1(genesis)?;
-        // Planned maintenance (#248) reads each block's parent state for its
-        // proposer rule; the dormant G5 arrival path (`membership.rs`) checks
-        // proposers before any parent state exists and has no maintenance
-        // rule. The two do not compose yet, so the combination is refused
-        // rather than run with one of them silently inexact.
-        if genesis.params.validator_maintenance_enabled_from_height.is_some() {
-            return Err(ConsensusError::Genesis(
-                "planned validator maintenance (#248) and the dormant G5 validator-set wiring \
-                 (#351) do not compose yet; refusing the combination"
-                    .to_string(),
-            ));
-        }
-        let membership = crate::membership::build(&db, &genesis_validators, rules)?;
-        Self::construct(db, state, mempool, genesis, validator_key, Some(membership))
+        Self::construct(
+            db,
+            state,
+            mempool,
+            genesis,
+            validator_key,
+            Some(certified_finality_from),
+        )
     }
 
     fn construct(
@@ -289,15 +278,48 @@ impl PoAEngine {
         mempool: Arc<Mempool>,
         genesis: &Genesis,
         validator_key: Option<KeyPair>,
-        membership: Option<Arc<G5Membership>>,
+        certified_finality_from: Option<BlockHeight>,
     ) -> Result<Self> {
         let genesis_validators = genesis
             .validator_pubkeys()
             .map_err(|e| ConsensusError::Genesis(e.to_string()))?;
 
         // Checked again here rather than trusted to genesis loading:
-        // `Genesis::new` builds a genesis without validating it.
+        // `Genesis::new` builds a genesis without validating it. Among them,
+        // `staking.epoch_length != 0`, refused for good: the G5 surface
+        // carries its own epoch length.
         check_protocol_v1(genesis)?;
+
+        // The G5 wiring (#351) iff the genesis carries the membership
+        // surface: the anchor from this database's ConsensusConfig record,
+        // the stored rows checked, before the engine exists.
+        let membership = match &genesis.params.membership {
+            None => None,
+            Some(surface) => Some(crate::membership::build(
+                &db,
+                &genesis_validators,
+                surface,
+                certified_finality_from,
+            )?),
+        };
+        // Planned maintenance (#248) reads each block's parent state for its
+        // proposer rule; the dormant G5 arrival path (`membership.rs`) checks
+        // proposers before any parent state exists and has no maintenance
+        // rule. The two do not compose yet, so the combination is refused
+        // rather than run with one of them silently inexact. Building the
+        // configuration only reads, so nothing has run when this refuses.
+        if membership.is_some()
+            && genesis
+                .params
+                .validator_maintenance_enabled_from_height
+                .is_some()
+        {
+            return Err(ConsensusError::Genesis(
+                "planned validator maintenance (#248) and the dormant G5 validator-set wiring \
+                 (#351) do not compose yet; refusing the combination"
+                    .to_string(),
+            ));
+        }
 
         // C5 (dormant): the registry freeze startup comparison, beside the
         // node's other startup checks.
@@ -325,7 +347,6 @@ impl PoAEngine {
             mempool,
             params: genesis.params.clone(),
             genesis_validators,
-            active_validator_set: RwLock::new(None),
             validator_key,
             best_block: RwLock::new(None),
             capacity,
@@ -401,21 +422,16 @@ impl PoAEngine {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Get the active validator set, computing it if necessary
+    /// Protocol v1's validator set: the static genesis list. Nothing changes
+    /// it in memory; the legacy staking-epoch writer is deleted (#351).
     fn get_active_validator_set(&self) -> Vec<[u8; 32]> {
-        // Check if we have an active set
-        if let Some(set) = self.active_validator_set.read().as_ref() {
-            return set.pubkeys();
-        }
-
-        // Fall back to genesis validators
         self.genesis_validators.clone()
     }
 
     /// The set that validates block `height` built on the canonical chain:
     /// the proposer's, the screening pass's and the query surface's.
     ///
-    /// Without the dormant G5 configuration this is
+    /// Without the G5 configuration this is
     /// [`Self::get_active_validator_set`], unchanged. With it, the set is
     /// resolved from committed state for a parent at `height - 1`, or at the
     /// head if that is lower (#351).
@@ -425,126 +441,6 @@ impl PoAEngine {
         };
         let parent = height.saturating_sub(1).min(self.current_height());
         crate::membership::set_on_canonical_ancestry(&self.db, membership, height, parent)
-    }
-
-    /// Compute the validator set for a new epoch based on staking state
-    pub fn compute_validator_set_for_epoch(&self, epoch: u64, active_from: BlockHeight, proposer_seed: [u8; 32]) -> Result<ValidatorSet> {
-        let staking_store = StakingStore::new(&self.db);
-        let delegation_store = DelegationStore::new(&self.db);
-
-        // Get all validators from staking
-        let all_validators = staking_store.get_all_validators()?;
-
-        // Filter and sort validators
-        let min_stake = self.params.staking.as_ref()
-            .map(|s| s.min_validator_stake)
-            .unwrap_or(0);
-        let max_validators = self.params.staking.as_ref()
-            .map(|s| s.max_validators)
-            .unwrap_or(100) as usize;
-
-        let mut eligible_validators: Vec<ValidatorSetEntry> = all_validators
-            .iter()
-            .filter(|v| {
-                // Must be active and not jailed
-                v.status == ValidatorStatus::Active && !v.is_jailed()
-            })
-            .filter_map(|v| {
-                // Get total voting power (self-stake + delegations)
-                let delegated = delegation_store
-                    .get_total_delegated_to_validator(&v.pubkey)
-                    .unwrap_or(0);
-                let voting_power = v.stake.saturating_add(delegated);
-
-                // Must meet minimum stake requirement
-                if voting_power >= min_stake {
-                    Some(ValidatorSetEntry::new(v.pubkey, voting_power, v.commission_bps))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        // Sort by voting power descending
-        eligible_validators.sort_by(|a, b| b.voting_power.cmp(&a.voting_power));
-
-        // Take top N validators
-        eligible_validators.truncate(max_validators);
-
-        // If no staking validators, use genesis validators
-        if eligible_validators.is_empty() {
-            eligible_validators = self.genesis_validators
-                .iter()
-                .map(|pubkey| ValidatorSetEntry::new(*pubkey, 1, 0))
-                .collect();
-        }
-
-        Ok(ValidatorSet::new(epoch, active_from, eligible_validators, proposer_seed))
-    }
-
-    /// Update the validator set if at an epoch boundary
-    ///
-    /// Inert in protocol v1: the constructor refuses `staking.epoch_length != 0`,
-    /// so the early return below is always taken. Kept for the canonical
-    /// validator-set history work (#266), which has to replace its direct,
-    /// unjournaled write before epochs can be enabled.
-    ///
-    /// Never under the dormant G5 configuration (#351), whatever
-    /// `staking.epoch_length` says. With a configuration, membership comes only
-    /// from `vset/` rows written in publication batches; this writer stores a
-    /// legacy `validator_sets` row out of band and swaps the in-memory set, and
-    /// `check_stored_rows` refuses any legacy row at the next start. So lifting
-    /// protocol v1's `epoch_length != 0` refusal can never re-enable it beside
-    /// the configuration.
-    fn maybe_update_validator_set(&self, height: BlockHeight, block_hash: &Hash) {
-        if self.membership.is_some() {
-            return;
-        }
-        let epoch_length = self.params.staking.as_ref()
-            .map(|s| s.epoch_length)
-            .unwrap_or(0);
-
-        // Skip if epoch transitions are disabled
-        if epoch_length == 0 {
-            return;
-        }
-
-        // Check if this is an epoch boundary
-        let is_epoch_boundary = height > 0 && height % epoch_length == 0;
-        if !is_epoch_boundary {
-            return;
-        }
-
-        let new_epoch = height / epoch_length;
-
-        // Use the block hash as the proposer seed for the new epoch
-        let proposer_seed: [u8; 32] = *block_hash.as_bytes();
-
-        // Compute new validator set
-        match self.compute_validator_set_for_epoch(new_epoch, height, proposer_seed) {
-            Ok(new_set) => {
-                let validator_count = new_set.len();
-                let total_power = new_set.total_voting_power;
-
-                // Store the validator set
-                let set_store = ValidatorSetStore::new(&self.db);
-                if let Err(e) = set_store.put_validator_set(&new_set) {
-                    warn!("Failed to store validator set for epoch {}: {}", new_epoch, e);
-                    return;
-                }
-
-                // Update active set
-                *self.active_validator_set.write() = Some(new_set);
-
-                info!(
-                    "Epoch {} started at height {}: {} validators, total voting power {}",
-                    new_epoch, height, validator_count, total_power
-                );
-            }
-            Err(e) => {
-                warn!("Failed to compute validator set for epoch {}: {}", new_epoch, e);
-            }
-        }
     }
 
     /// The protocol v1 proposer for `height`: round robin over the active
@@ -1823,9 +1719,6 @@ impl PoAEngine {
         // fail-stops the engine; the block above is committed either way.
         self.check_finality()?;
 
-        // Check if we need to update the validator set (epoch boundary)
-        self.maybe_update_validator_set(height, &block.hash());
-
         Ok(block)
     }
 
@@ -1989,9 +1882,6 @@ impl PoAEngine {
         // Check if any blocks can be finalized. A failed finality write
         // fail-stops the engine; the block above is committed either way.
         self.check_finality()?;
-
-        // Check if we need to update the validator set (epoch boundary)
-        self.maybe_update_validator_set(height, &hash);
 
         Ok(())
     }
@@ -2575,69 +2465,6 @@ mod tests {
         assert_eq!(genesis_block.height(), 0);
         assert!(genesis_block.header.parent_hash.is_zero());
         assert_eq!(engine.current_height(), 0);
-    }
-
-    /// F361-4 (#351): the legacy epoch writer never runs beside the dormant G5
-    /// configuration. The staking epoch length is set on the engine directly,
-    /// as if protocol v1's `epoch_length != 0` refusal had been lifted. Without
-    /// a configuration the same call writes a legacy `validator_sets` row and
-    /// swaps the in-memory set (the control); with one it writes nothing.
-    #[tokio::test]
-    async fn the_legacy_epoch_writer_never_runs_beside_the_g5_configuration() {
-        fn lifted(mut engine: PoAEngine) -> PoAEngine {
-            engine.params.staking = Some(sumchain_primitives::StakingParams {
-                epoch_length: 10,
-                ..Default::default()
-            });
-            engine
-        }
-        fn legacy_rows(db: &Database) -> usize {
-            db.iter_checked_from(sumchain_storage::cf::VALIDATOR_SETS, None)
-                .unwrap()
-                .count()
-        }
-
-        // Control: no configuration, so the legacy writer acts at a boundary.
-        let (db, state, mempool, genesis, key, _dir) = setup();
-        let engine = lifted(
-            PoAEngine::new(
-                db.clone(),
-                state,
-                mempool,
-                &genesis,
-                Some(KeyPair::from_bytes(key)),
-            )
-            .unwrap(),
-        );
-        engine.maybe_update_validator_set(10, &Hash::ZERO);
-        assert_eq!(legacy_rows(&db), 1, "the control: the legacy writer ran");
-        assert!(engine.active_validator_set.read().is_some());
-
-        // With a configuration: nothing at any boundary.
-        let (db, state, mempool, genesis, key, _dir2) = setup();
-        let mut engine = lifted(
-            PoAEngine::new(
-                db.clone(),
-                state,
-                mempool,
-                &genesis,
-                Some(KeyPair::from_bytes(key)),
-            )
-            .unwrap(),
-        );
-        engine.membership = Some(crate::membership::test_configuration(
-            genesis.validator_pubkeys().unwrap(),
-            10,
-        ));
-        for height in [10, 20, 30, 100] {
-            engine.maybe_update_validator_set(height, &Hash::ZERO);
-        }
-        assert_eq!(
-            legacy_rows(&db),
-            0,
-            "no legacy row beside the configuration"
-        );
-        assert!(engine.active_validator_set.read().is_none());
     }
 
     #[tokio::test]

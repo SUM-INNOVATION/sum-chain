@@ -174,7 +174,7 @@ fn q1_protocol_v1_epoch_length_zero_has_no_schedule() {
     for a in [0u64, 1, 7, u64::MAX] {
         let err = EpochSchedule::new(0, a).unwrap_err();
         assert!(matches!(err, G5Error::StaticMembership));
-        assert!(err.to_string().contains("epoch_length is 0"), "{err}");
+        assert!(err.to_string().contains("epoch length is 0"), "{err}");
     }
 }
 
@@ -979,11 +979,27 @@ fn certifier_a_transition_block_is_certified_by_the_set_before_the_one_it_writes
 
 /// A synthetic configuration: L, A and `max_validators` as given, minimum
 /// stake 1, N_min = 5, the synthetic genesis list as anchor.
+/// A configuration with certified finality taken to be active from height 0
+/// (the test stand-in for an applied manifest; G2-d).
 fn membership(l: u64, a: u64, max_validators: usize) -> G5Membership {
     G5Membership::new(
         EpochSchedule::new(l, a).unwrap(),
         RATIFIED_N_MIN,
         max_validators,
+        1,
+        genesis(),
+    )
+    .unwrap()
+    .with_certified_finality_from(0)
+}
+
+/// The same configuration with certified finality not active anywhere: what
+/// this binary runs under, since it can apply no manifest.
+fn membership_without_finality(l: u64, a: u64) -> G5Membership {
+    G5Membership::new(
+        EpochSchedule::new(l, a).unwrap(),
+        RATIFIED_N_MIN,
+        5,
         1,
         genesis(),
     )
@@ -1446,6 +1462,79 @@ fn wiring_unwinding_a_transition_block_removes_its_row_with_the_rest() {
     assert_eq!(stored_epochs(&d), Vec::<u64>::new());
 }
 
+// ── G2-d, the engine halts before A without certified finality ────────────
+
+/// Without certified finality active at or below A, the rules govern no
+/// height at or above A: the set, the transition write and a restart from a
+/// head at or above A are all refused, naming G2-d. Below A the anchor
+/// governs, so the chain runs up to A and halts there.
+#[test]
+fn without_certified_finality_the_rules_halt_before_the_activation_height() {
+    let (d, _t) = db();
+    let (l, a) = (4u64, 8u64);
+    let m = membership_without_finality(l, a);
+    assert_eq!(m.certified_finality_from(), None);
+    // Below A: the anchor, as under static membership.
+    for h in [1, 5, a - 1] {
+        assert_eq!(governing_set(&d, h, &m, None).unwrap(), genesis(), "h={h}");
+    }
+    // From A: refused.
+    for h in [a, a + 1, 100] {
+        assert!(
+            matches!(
+                governing_set(&d, h, &m, None),
+                Err(G5Error::CertifiedFinalityNotActive { height, activation: 8, certified_finality_from: None }) if height == h
+            ),
+            "h={h}"
+        );
+    }
+    // The transition write refuses too; a non-transition block below A does not.
+    let mut cand = CandidateExecution::new(&d, LIMIT);
+    {
+        let mut view = cand.view();
+        assert!(stage_boundary_row(&mut view, a - 1, &m).unwrap().is_none());
+        assert!(matches!(
+            stage_boundary_row(&mut view, a + 3, &m),
+            Err(G5Error::CertifiedFinalityNotActive { .. })
+        ));
+    }
+    drop(cand);
+    // A restart: a head below A starts (and halts before A); a head at or
+    // above A was accepted against G2-d and is refused.
+    publish_plain_range(&d, block(Hash::ZERO, 0, 0).hash(), 1, a);
+    assert_eq!(check_restart(&d, &m, a - 1).unwrap(), genesis());
+    assert!(matches!(
+        check_restart(&d, &m, a),
+        Err(G5Error::CertifiedFinalityNotActive { .. })
+    ));
+}
+
+/// Finality active only above A does not satisfy G2-d; at or below A it does.
+#[test]
+fn certified_finality_must_be_active_at_or_below_the_activation_height() {
+    let (d, _t) = db();
+    let (l, a) = (4u64, 8u64);
+    let above = membership_without_finality(l, a).with_certified_finality_from(a + 1);
+    assert!(matches!(
+        governing_set(&d, a, &above, None),
+        Err(G5Error::CertifiedFinalityNotActive {
+            certified_finality_from: Some(9),
+            ..
+        })
+    ));
+    for from in [0, 1, a] {
+        let m = membership_without_finality(l, a).with_certified_finality_from(from);
+        // Epoch 2 (heights 8..12) is the activation anchor: no row, no
+        // certificate needed, so the anchor governs A.
+        assert_eq!(
+            governing_set(&d, a, &m, None).unwrap(),
+            genesis(),
+            "from={from}"
+        );
+        m.require_certified_finality(u64::MAX).unwrap();
+    }
+}
+
 // ── dormancy: wired only behind a configuration production never builds ───
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1583,8 +1672,10 @@ fn the_g5_module_is_named_only_by_the_dormant_wiring() {
         }
         for needle in [
             "G5Membership",
-            "DormantMembershipRules",
+            "MembershipParams",
             "with_dormant_membership",
+            "with_certified_finality_from",
+            "new_assuming_certified_finality_from",
         ] {
             assert!(
                 !code.iter().any(|l| l.contains(needle)),
@@ -1594,65 +1685,227 @@ fn the_g5_module_is_named_only_by_the_dormant_wiring() {
     }
 }
 
-/// No production path constructs the configuration (#351).
+/// The engine is configured iff its genesis carries the membership surface
+/// (#351), and no production path can have one.
 ///
-/// * `PoAEngine::new_with_dormant_membership` is defined and never called.
-/// * It is the only caller of the engine's `membership::build`, the only
-///   production `G5Membership::new`, and of the executor's
-///   `with_dormant_membership`; `PoAEngine::new` passes `None`.
+/// * The engine builds the configuration in exactly one place, the
+///   `Some(surface)` arm of a match on `genesis.params.membership`; it is the
+///   only production `G5Membership::new` caller (through the engine's
+///   `membership::build`) and the only caller of the executor's
+///   `with_dormant_membership`.
+/// * Every genesis document load refuses the surface:
+///   `Genesis::validate` calls `refuse_unallocated_membership`.
+/// * `PoAEngine::new` passes no certified-finality height, so with a surface
+///   it halts before the activation height (G2-d). The test stand-in
+///   `new_assuming_certified_finality_from` is defined and never named by
+///   another production source, and `with_certified_finality_from` is named
+///   only by the engine's build and its unit-test configuration.
+/// * The legacy staking-epoch writer is deleted: nothing in production names
+///   it, and only its store defines `put_validator_set`.
+///
+/// `dormancy_guard_positive_controls` (below) plants each forbidden wiring in a
+/// copy of the sources and shows this check refuses it.
 #[test]
 fn no_production_path_constructs_the_dormant_configuration() {
     let sources = workspace_sources();
-    let at = |needle: &str| -> Vec<(String, String)> { lines_with(&sources, needle) };
-    assert_eq!(
-        at("new_with_dormant_membership"),
-        [(
-            "crates/consensus/src/poa.rs".to_string(),
-            "pub fn new_with_dormant_membership(".to_string()
-        )],
-        "the engine's dormant constructor is defined and never named again"
-    );
-    assert_eq!(
+    check_configured_only_by_the_surface(&sources).unwrap();
+}
+
+/// The checks of [`no_production_path_constructs_the_dormant_configuration`],
+/// over `sources`, so the positive controls can run them on planted copies.
+fn check_configured_only_by_the_surface(sources: &[(String, Vec<String>)]) -> Result<(), String> {
+    let at = |needle: &str| -> Vec<(String, String)> { lines_with(sources, needle) };
+    // Compared as sorted lists: the scan's file order is the file system's.
+    let expect = |what: &str, mut got: Vec<(String, String)>, want: &[(&str, &str)]| {
+        let mut want: Vec<(String, String)> = want
+            .iter()
+            .map(|(f, l)| (f.to_string(), l.to_string()))
+            .collect();
+        got.sort();
+        want.sort();
+        if got == want {
+            Ok(())
+        } else {
+            Err(format!("{what}: found {got:?}, expected {want:?}"))
+        }
+    };
+    const POA: &str = "crates/consensus/src/poa.rs";
+    const MEMBERSHIP: &str = "crates/consensus/src/membership.rs";
+    expect(
+        "the configuration is built only from the genesis surface",
         at("membership::build("),
-        [(
-            "crates/consensus/src/poa.rs".to_string(),
-            "let membership = crate::membership::build(&db, &genesis_validators, rules)?;"
-                .to_string()
+        &[(POA, "Some(surface) => Some(crate::membership::build(")],
+    )?;
+    expect(
+        "the build is the surface arm of one match on the genesis surface",
+        at("genesis.params.membership"),
+        &[(POA, "let membership = match &genesis.params.membership {")],
+    )?;
+    let poa = &sources
+        .iter()
+        .find(|(f, _)| f == POA)
+        .ok_or("poa.rs not found")?
+        .1;
+    let m = poa
+        .iter()
+        .position(|l| l.trim() == "let membership = match &genesis.params.membership {")
+        .ok_or("the match on the surface is gone")?;
+    let arms: Vec<&str> = poa[m + 1..m + 3].iter().map(|l| l.trim()).collect();
+    if arms
+        != [
+            "None => None,",
+            "Some(surface) => Some(crate::membership::build(",
+        ]
+    {
+        return Err(format!("the match on the surface has other arms: {arms:?}"));
+    }
+    if naming(sources, "G5Membership::new(") != [MEMBERSHIP] {
+        return Err(format!(
+            "G5Membership::new( named in production by {:?}",
+            naming(sources, "G5Membership::new(")
+        ));
+    }
+    expect(
+        "the executor receives a configuration only from the engine",
+        at("with_dormant_membership"),
+        &[
+            (
+                POA,
+                "Some(m) => executor.with_dormant_membership(m.clone()),",
+            ),
+            (
+                "crates/state/src/executor.rs",
+                "pub fn with_dormant_membership(mut self, membership: Arc<G5Membership>) -> Self {",
+            ),
+        ],
+    )?;
+    expect(
+        "every genesis document load refuses the surface",
+        at("refuse_unallocated_membership()"),
+        &[(
+            "crates/genesis/src/lib.rs",
+            "self.params.refuse_unallocated_membership()?;",
         )],
-        "the configuration is built only inside the dormant constructor"
-    );
-    assert_eq!(
-        naming(&sources, "G5Membership::new("),
-        ["crates/consensus/src/membership.rs"],
-        "the configuration is constructed only by the engine's build"
-    );
-    let mut setter: Vec<(String, String)> = at("with_dormant_membership")
-        .into_iter()
-        .filter(|(_, l)| !l.contains("new_with_dormant_membership"))
-        .collect();
-    setter.sort();
-    assert_eq!(
-        setter,
-        [
-            (
-                "crates/consensus/src/poa.rs".to_string(),
-                "Some(m) => executor.with_dormant_membership(m.clone()),".to_string()
-            ),
-            (
-                "crates/state/src/executor.rs".to_string(),
-                "pub fn with_dormant_membership(mut self, membership: Arc<G5Membership>) -> Self {"
-                    .to_string()
-            ),
-        ],
-        "the executor receives a configuration only from the engine"
-    );
+    )?;
     let construct: Vec<String> = at("Self::construct(").into_iter().map(|(_, l)| l).collect();
-    assert_eq!(
-        construct,
-        [
+    if construct
+        != [
             "Self::construct(db, state, mempool, genesis, validator_key, None)",
-            "Self::construct(db, state, mempool, genesis, validator_key, Some(membership))",
+            "Self::construct(",
+        ]
+    {
+        return Err(format!("the engine's constructors changed: {construct:?}"));
+    }
+    expect(
+        "the test stand-in is defined and never named again",
+        at("new_assuming_certified_finality_from"),
+        &[(POA, "pub fn new_assuming_certified_finality_from(")],
+    )?;
+    expect(
+        "a certified-finality height is set only by the engine's build and its unit tests",
+        at("with_certified_finality_from("),
+        &[
+            (
+                MEMBERSHIP,
+                "membership = membership.with_certified_finality_from(h_f);",
+            ),
+            (MEMBERSHIP, ".with_certified_finality_from(0),"),
+            (
+                "crates/storage/src/validator_set_g5.rs",
+                "pub fn with_certified_finality_from(mut self, height: BlockHeight) -> Self {",
+            ),
         ],
-        "PoAEngine::new passes no configuration"
+    )?;
+    for gone in [
+        "compute_validator_set_for_epoch",
+        "maybe_update_validator_set",
+    ] {
+        expect("the legacy staking-epoch writer is deleted", at(gone), &[])?;
+    }
+    expect(
+        "only the legacy store defines put_validator_set",
+        at("put_validator_set("),
+        &[(
+            "crates/storage/src/schema.rs",
+            "pub fn put_validator_set(&self, validator_set: &ValidatorSet) -> Result<()> {",
+        )],
+    )?;
+    Ok(())
+}
+
+/// Positive controls, to the standard of #399's guard: the corrected
+/// guard still detects forbidden production wiring. Each case plants one
+/// forbidden line in a copy of the real sources and expects a refusal.
+#[test]
+fn dormancy_guard_positive_controls() {
+    let real = workspace_sources();
+    check_configured_only_by_the_surface(&real).unwrap();
+    let plant = |file: &str, line: &str| -> Vec<(String, Vec<String>)> {
+        let mut copy = real.clone();
+        let entry = copy
+            .iter_mut()
+            .find(|(f, _)| f == file)
+            .unwrap_or_else(|| panic!("{file} not in the scan"));
+        entry.1.push(line.to_string());
+        copy
+    };
+    let cases = [
+        (
+            "the node calls the test stand-in",
+            "crates/node/src/node.rs",
+            "let e = PoAEngine::new_assuming_certified_finality_from(db, s, m, &g, k, 0)?;",
+        ),
+        (
+            "a second build outside the surface arm",
+            "crates/consensus/src/poa.rs",
+            "let extra = crate::membership::build(&db, &v, &p, None)?;",
+        ),
+        (
+            "a configuration built outside the engine",
+            "crates/node/src/main.rs",
+            "let m = G5Membership::new(s, 5, 5, 1, anchor)?;",
+        ),
+        (
+            "the executor configured outside the engine",
+            "crates/node/src/node.rs",
+            "let x = executor.with_dormant_membership(m);",
+        ),
+        (
+            "a certified-finality height set in production",
+            "crates/node/src/node.rs",
+            "let m = m.with_certified_finality_from(0);",
+        ),
+        (
+            "the legacy writer restored",
+            "crates/consensus/src/poa.rs",
+            "self.maybe_update_validator_set(height, &hash);",
+        ),
+        (
+            "a legacy epoch-set write outside its store",
+            "crates/consensus/src/poa.rs",
+            "set_store.put_validator_set(&new_set)?;",
+        ),
+        (
+            "a third engine constructor",
+            "crates/consensus/src/poa.rs",
+            "Self::construct(db, state, mempool, genesis, validator_key, Some(0))",
+        ),
+    ];
+    for (what, file, line) in cases {
+        assert!(
+            check_configured_only_by_the_surface(&plant(file, line)).is_err(),
+            "the guard missed: {what}"
+        );
+    }
+    // The load refusal removed: refused too.
+    let mut copy = real.clone();
+    for (f, code) in copy.iter_mut() {
+        if f == "crates/genesis/src/lib.rs" {
+            code.retain(|l| !l.contains("refuse_unallocated_membership()"));
+        }
+    }
+    assert!(
+        check_configured_only_by_the_surface(&copy).is_err(),
+        "the guard missed: the load refusal removed"
     );
 }

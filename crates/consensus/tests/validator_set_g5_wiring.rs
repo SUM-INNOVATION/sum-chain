@@ -1,8 +1,12 @@
 //! The dormant G5 validator-set wiring in the engine (#351), on real on-disk
 //! RocksDB, through the live import and proposer paths.
 //!
-//! `PoAEngine::new_with_dormant_membership` is constructed here, and only in
-//! tests: no production path calls it. With it:
+//! The engine is configured iff its genesis carries the membership surface
+//! (`ChainParams::membership`), which every genesis document load refuses,
+//! so only tests build one, with `Genesis::new`. Certified finality is taken to
+//! be active from height 0 through `PoAEngine::new_assuming_certified_finality_from`,
+//! the stand-in for an applied manifest (G2-d), except where a test shows the
+//! halt before the activation height. With a configuration:
 //! * the anchor membership is field 0x0003 of the node's ConsensusConfig
 //!   record;
 //! * the stored rows are checked before the rules govern the database, and
@@ -27,13 +31,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use sumchain_consensus::consensus_config::check_at_startup;
-use sumchain_consensus::membership::DormantMembershipRules;
 use sumchain_consensus::reorg::{
     apply_branch, execute_reorg, execute_rollback, plan_rollback, resume, ReorgPlan,
 };
 use sumchain_consensus::{ConsensusEngine, ConsensusError, ConsensusQuery, PoAEngine};
 use sumchain_crypto::{sign, KeyPair};
-use sumchain_genesis::{ChainParams, Genesis};
+use sumchain_genesis::{ChainParams, Genesis, MembershipParams};
 use sumchain_primitives::staking::{DelegateData, StakingOperation, StakingParams, StakingTxData};
 use sumchain_primitives::{
     Block, BlockHeader, Hash, SignedTransaction, TransactionV2, ValidatorInfo, ValidatorSet,
@@ -143,11 +146,13 @@ fn genesis() -> Genesis {
     genesis_with(&anchor_keys(), params())
 }
 
-fn rules(l: u64, a: u64) -> DormantMembershipRules {
-    DormantMembershipRules {
+/// The membership surface for epoch length `l` and activation `a`:
+/// minimum stake 1, at most five members. Test fixtures.
+fn rules(l: u64, a: u64) -> MembershipParams {
+    MembershipParams {
+        activation_height: a,
         epoch_length: l,
-        activation: a,
-        min_stake: 1,
+        min_validator_stake: 1,
         max_validators: 5,
     }
 }
@@ -162,7 +167,8 @@ fn builder_membership(l: u64, a: u64) -> Arc<G5Membership> {
             1,
             anchor(),
         )
-        .unwrap(),
+        .unwrap()
+        .with_certified_finality_from(0),
     )
 }
 
@@ -348,7 +354,7 @@ struct Node {
     dir: TempDir,
     db: Arc<Database>,
     state: Arc<StateManager>,
-    rules: Option<DormantMembershipRules>,
+    rules: Option<MembershipParams>,
     engine: Arc<PoAEngine>,
 }
 
@@ -356,14 +362,23 @@ fn engine_on(
     db: &Arc<Database>,
     state: &Arc<StateManager>,
     g: &Genesis,
-    rules: Option<DormantMembershipRules>,
+    rules: Option<MembershipParams>,
     key: Option<KeyPair>,
 ) -> sumchain_consensus::Result<PoAEngine> {
     let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
     match rules {
         None => PoAEngine::new(db.clone(), state.clone(), mempool, g, key),
         Some(r) => {
-            PoAEngine::new_with_dormant_membership(db.clone(), state.clone(), mempool, g, key, r)
+            let mut g = g.clone();
+            g.params.membership = Some(r);
+            PoAEngine::new_assuming_certified_finality_from(
+                db.clone(),
+                state.clone(),
+                mempool,
+                &g,
+                key,
+                0,
+            )
         }
     }
 }
@@ -371,7 +386,7 @@ fn engine_on(
 impl Node {
     /// A fresh node: staking seeded, the consensus-configuration baseline
     /// recorded (as node start does, before the engine), genesis initialized.
-    fn new(g: &Genesis, rules: Option<DormantMembershipRules>) -> Self {
+    fn new(g: &Genesis, rules: Option<MembershipParams>) -> Self {
         let dir = TempDir::new().unwrap();
         let db = Arc::new(Database::open_default(dir.path()).unwrap());
         seed(&db);
@@ -393,7 +408,7 @@ impl Node {
     fn restart(
         self,
         g: &Genesis,
-        rules: Option<DormantMembershipRules>,
+        rules: Option<MembershipParams>,
     ) -> Result<Self, (TempDir, ConsensusError)> {
         let Node {
             dir,
@@ -581,11 +596,11 @@ async fn protocol_v1_refusals_still_apply_and_the_values_are_checked() {
     // L = 0 and max_validators above 29,127 are refused.
     let g = genesis();
     for bad in [
-        DormantMembershipRules {
+        MembershipParams {
             epoch_length: 0,
             ..rules(4, 0)
         },
-        DormantMembershipRules {
+        MembershipParams {
             max_validators: 29_128,
             ..rules(4, 0)
         },
@@ -1156,6 +1171,107 @@ async fn the_one_set_reorg_functions_refuse_under_a_configuration() {
     )
     .unwrap();
     assert_eq!(x.head().hash(), w.b3.hash());
+}
+
+// ── configured iff the genesis carries the surface; G2-d ───────────────────
+
+/// `PoAEngine::new`, the production constructor, on a genesis carrying the
+/// membership surface (built with `Genesis::new`; every document load refuses
+/// it): the configuration is built from the surface, the anchor governs below
+/// A, and with no certified finality (this binary can apply no manifest) the
+/// engine halts before A. It still starts from a head below A. The test
+/// stand-in for an applied manifest, on the same database, takes the block at
+/// A, so the halt is the G2-d check and nothing else.
+#[tokio::test]
+async fn the_production_constructor_is_configured_by_the_surface_and_halts_before_a() {
+    let (l, a) = (4u64, 4u64);
+    let mut g = genesis();
+    g.params.membership = Some(rules(l, a));
+    let mut b = Builder::new(&g, Some(builder_membership(l, a)));
+    let blocks: Vec<Block> = (1..=a).map(|_| b.produce(Vec::new())).collect();
+
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(Database::open_default(dir.path()).unwrap());
+    seed(&db);
+    check_at_startup(&db, &g, 0).unwrap();
+    let state = Arc::new(StateManager::new(db.clone(), CHAIN_ID));
+    let mempool = || Arc::new(Mempool::new(MempoolConfig::default()));
+    let x = PoAEngine::new(db.clone(), state.clone(), mempool(), &g, None).unwrap();
+    x.init_genesis(&g).unwrap();
+    for blk in &blocks[..(a - 1) as usize] {
+        x.import_block(blk.clone()).await.unwrap();
+    }
+    assert_eq!(x.validators().len(), 0, "no set for height A");
+    assert_eq!(x.get_proposer(a), [0u8; 32]);
+    assert_eq!(x.get_proposer(a - 1), anchor()[((a - 1) % 2) as usize]);
+    let refused = x.import_block(blocks[(a - 1) as usize].clone()).await;
+    assert!(
+        matches!(&refused, Err(ConsensusError::Membership(m)) if m.contains("G2-d")),
+        "{refused:?}"
+    );
+    assert_eq!(x.current_height(), a - 1);
+    drop(x);
+
+    // A restart from a head below A: the start succeeds.
+    let x = PoAEngine::new(db.clone(), state.clone(), mempool(), &g, None).unwrap();
+    assert_eq!(x.load_chain().unwrap().unwrap().height(), a - 1);
+    drop(x);
+
+    // The stand-in for an applied manifest (certified finality from 0 <= A).
+    let y = PoAEngine::new_assuming_certified_finality_from(
+        db.clone(),
+        state.clone(),
+        mempool(),
+        &g,
+        None,
+        0,
+    )
+    .unwrap();
+    y.load_chain().unwrap();
+    y.import_block(blocks[(a - 1) as usize].clone())
+        .await
+        .unwrap();
+    assert_eq!(y.current_height(), a);
+}
+
+/// Planned maintenance (#248) and the G5 configuration do not compose yet: a
+/// genesis carrying both the membership surface and the maintenance gate is
+/// refused by both constructors, `PoAEngine::new` and the test stand-in,
+/// before an engine exists. The surface alone builds, so the refusal is the
+/// combination's.
+#[tokio::test]
+async fn the_membership_surface_beside_the_maintenance_gate_is_refused_by_both_constructors() {
+    let mut g = genesis();
+    g.params.membership = Some(rules(4, 4));
+    let dir = TempDir::new().unwrap();
+    let db = Arc::new(Database::open_default(dir.path()).unwrap());
+    seed(&db);
+    check_at_startup(&db, &g, 0).unwrap();
+    let state = Arc::new(StateManager::new(db.clone(), CHAIN_ID));
+    let mempool = || Arc::new(Mempool::new(MempoolConfig::default()));
+    let mut both = g.clone();
+    both.params.validator_maintenance_enabled_from_height = Some(1);
+    let refused = |r: Result<PoAEngine, ConsensusError>| match r {
+        Err(ConsensusError::Genesis(m)) => assert!(m.contains("do not compose yet"), "{m}"),
+        Err(e) => panic!("refused for another reason: {e}"),
+        Ok(_) => panic!("the combination built an engine"),
+    };
+    refused(PoAEngine::new(
+        db.clone(),
+        state.clone(),
+        mempool(),
+        &both,
+        None,
+    ));
+    refused(PoAEngine::new_assuming_certified_finality_from(
+        db.clone(),
+        state.clone(),
+        mempool(),
+        &both,
+        None,
+        0,
+    ));
+    assert!(PoAEngine::new(db.clone(), state.clone(), mempool(), &g, None).is_ok());
 }
 
 // ── production: unchanged ───────────────────────────────────────────────────

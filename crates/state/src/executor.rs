@@ -468,9 +468,10 @@ pub struct BlockExecutor {
     compute_pool_block:
         parking_lot::Mutex<Option<crate::compute_pool_executor::ComputePoolBlockState>>,
     /// The dormant G5 validator-set wiring (#351). `None` unless
-    /// [`Self::with_dormant_membership`] is called, which no production path
-    /// does: [`Self::new`] leaves it `None`, and then execution stages no
-    /// validator-set row and reads none.
+    /// [`Self::with_dormant_membership`] is called, which only the consensus
+    /// engine does, and only when its genesis carries the membership surface
+    /// that every genesis document load refuses: [`Self::new`] leaves it
+    /// `None`, and then execution stages no validator-set row and reads none.
     membership: Option<Arc<G5Membership>>,
 }
 
@@ -570,8 +571,9 @@ impl BlockExecutor {
     /// candidate, so a boundary block's validator-set row is written by that
     /// block's publication batch and by nothing else.
     ///
-    /// Called only by `PoAEngine::new_with_dormant_membership` and by tests.
-    /// No production path constructs a [`G5Membership`].
+    /// Called only by the consensus engine's constructor, when its genesis
+    /// carries the membership surface, and by tests. No production
+    /// path has that surface, so none constructs a [`G5Membership`].
     pub fn with_dormant_membership(mut self, membership: Arc<G5Membership>) -> Self {
         self.membership = Some(membership);
         self
