@@ -354,6 +354,23 @@ pub enum GenesisError {
     /// what the activation change applies in its place.
     #[error("validator_maintenance_enabled_from_height = {gate} refused: {rule}")]
     ValidatorMaintenanceLoadRule { gate: u64, rule: String },
+
+    /// The G5 membership surface (#351) is dormant. None of it is
+    /// allocated in any consensus-configuration schema this binary writes, so
+    /// a genesis document that sets it is refused at load
+    /// ([`ChainParams::refuse_unallocated_membership`]) on every network.
+    #[error(
+        "membership is set, but the G5 membership surface is not allocated in any \
+         consensus-configuration schema this binary writes (dormant, provisional): refused"
+    )]
+    MembershipNotAllocated,
+
+    /// A load-time rule for the G5 membership surface fails. Dormant: every
+    /// genesis document load refuses the surface outright first
+    /// ([`GenesisError::MembershipNotAllocated`]); these rules are what the
+    /// allocation applies in its place.
+    #[error("membership refused: {rule}")]
+    MembershipLoadRule { rule: &'static str },
 }
 
 pub type Result<T> = std::result::Result<T, GenesisError>;
@@ -3311,6 +3328,40 @@ pub struct ChainParams {
     /// binary: the profile is compiled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validator_maintenance_test_limits: Option<(u64, u64, u64, u64)>,
+
+    /// #351 G5 validator-set membership surface:
+    /// the typed, all-or-nothing gate for dynamic membership. DORMANT and
+    /// PROVISIONAL: no value is chosen, and none of it is allocated in any
+    /// consensus-configuration schema this binary writes, so a genesis
+    /// document load refuses it if set
+    /// ([`ChainParams::refuse_unallocated_membership`]). It is not in
+    /// `activation_heights()` either; it joins the configuration with its
+    /// field ids at allocation. Present, the engine runs the G5 rules from
+    /// its activation height, and only once certified finality is active at
+    /// or below that height (G2-d). `staking.epoch_length != 0` stays refused
+    /// for good: the surface carries its own epoch length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership: Option<MembershipParams>,
+}
+
+/// The G5 membership surface (#351): every value present or none.
+///
+/// One struct, so a partial surface does not parse, and unknown fields are
+/// refused. Every value is the caller's; none is chosen anywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MembershipParams {
+    /// A: the first height the G5 rules govern.
+    pub activation_height: u64,
+    /// L > 0: the G5 epoch length. Separate from `staking.epoch_length`,
+    /// which stays 0.
+    pub epoch_length: u64,
+    /// Q4's minimum self-stake plus delegations. Separate from
+    /// `staking.min_validator_stake`, CreateValidator's floor.
+    pub min_validator_stake: Balance,
+    /// Q4's `max_validators`: from the ratified N_min (5) to the ratified cap
+    /// (29,127). Separate from `staking.max_validators`, the registration cap.
+    pub max_validators: u32,
 }
 
 fn default_inference_verifier_unbonding_period_blocks() -> u64 {
@@ -3764,6 +3815,8 @@ impl Default for ChainParams {
             // Planned validator maintenance (#248): dormant, no gate.
             validator_maintenance_enabled_from_height: None,
             validator_maintenance_test_limits: None,
+            // #351 G5 membership surface: dormant, no surface.
+            membership: None,
         }
     }
 }
@@ -3876,6 +3929,23 @@ impl ChainParams {
         Ok(())
     }
 
+    /// The G5 membership surface (#351) is dormant: refuse a genesis
+    /// document that sets it. Nothing of it is allocated in any
+    /// consensus-configuration schema this binary writes, so a genesis that
+    /// set it would change which validators sign without changing any digest.
+    ///
+    /// Called by [`Genesis::validate`], the check every genesis document load
+    /// runs, on every network. Not part of [`Self::validate`], the runtime
+    /// check, so that tests which build a chain in memory with
+    /// [`Genesis::new`] can model the surface; nothing in production builds
+    /// chain parameters that way.
+    pub fn refuse_unallocated_membership(&self) -> Result<()> {
+        if self.membership.is_some() {
+            return Err(GenesisError::MembershipNotAllocated);
+        }
+        Ok(())
+    }
+
     /// Planned validator maintenance (#248): the load-time rules for the gate
     /// G, checked in this order when G is set:
     ///
@@ -3931,6 +4001,44 @@ impl ChainParams {
                         .to_string(),
                 )
             }
+        }
+        Ok(())
+    }
+
+    /// The load-time rules for the G5 membership surface, in this order:
+    ///
+    /// 1. `epoch_length` is at least 1;
+    /// 2. `max_validators` is at least the ratified N_min,
+    ///    [`pool_topology::PRODUCT_MINIMUM`] (5), and at most the ratified
+    ///    cap, [`MAX_GENESIS_VALIDATORS`] (29,127; VS-6(a));
+    /// 3. `staking.epoch_length` is 0: the legacy staking epochs stay refused
+    ///    for good, whatever the surface says.
+    ///
+    /// With no surface nothing is required. DORMANT: every genesis document
+    /// load refuses the surface first
+    /// ([`Self::refuse_unallocated_membership`]). The allocation replaces
+    /// that refusal with this check; until then it is called by tests only.
+    /// Whether certified finality is active at or below the activation height
+    /// is not a load rule: it is the state an applied manifest
+    /// creates, which the engine checks.
+    pub fn check_membership_load_rules(&self) -> Result<()> {
+        let Some(m) = &self.membership else {
+            return Ok(());
+        };
+        let refuse = |rule| Err(GenesisError::MembershipLoadRule { rule });
+        if m.epoch_length == 0 {
+            return refuse("membership.epoch_length must be at least 1");
+        }
+        if (m.max_validators as usize) < pool_topology::PRODUCT_MINIMUM {
+            return refuse("membership.max_validators must be at least N_min = 5");
+        }
+        if m.max_validators as usize > MAX_GENESIS_VALIDATORS {
+            return refuse("membership.max_validators must be at most 29127");
+        }
+        if self.staking.as_ref().is_some_and(|s| s.epoch_length != 0) {
+            return refuse(
+                "staking.epoch_length must stay 0; the surface carries its own epoch length",
+            );
         }
         Ok(())
     }
@@ -5256,6 +5364,8 @@ impl Genesis {
         self.params.refuse_unallocated_registry_ingress()?;
         // Planned validator maintenance (#248): dormant, not allocated.
         self.params.refuse_unallocated_validator_maintenance()?;
+        // The G5 membership surface (#351): dormant, not allocated.
+        self.params.refuse_unallocated_membership()?;
 
         self.check_validator_rules()?;
 
