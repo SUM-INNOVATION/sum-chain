@@ -354,6 +354,9 @@ pub use sumchain_primitives::inference_attestation::InferenceAttestationStatusIn
 pub struct ValidatorInfo {
     pub public_key: String,
     pub address: String,
+    /// Whether this validator is the PROJECTED proposer at `current_height`,
+    /// computed by the engine from the current head state; not a statement
+    /// about who signed an existing block (that is the block header's key).
     pub is_current_proposer: bool,
 }
 
@@ -362,6 +365,9 @@ pub struct ValidatorInfo {
 pub struct ValidatorSetInfo {
     pub validators: Vec<ValidatorInfo>,
     pub current_height: BlockHeight,
+    /// Index of the PROJECTED proposer at `current_height` (see
+    /// [`ValidatorInfo::is_current_proposer`]). Field name unchanged for
+    /// client compatibility.
     pub current_proposer_index: usize,
 }
 

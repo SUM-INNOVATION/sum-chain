@@ -5268,6 +5268,15 @@ impl BlockExecutor {
         )
         .map_err(StateError::BlockValidation)?;
 
+        // Planned maintenance (#248, dormant): staking operation 11 or 12 below
+        // its gate makes the whole block invalid.
+        crate::validator_maintenance::check_block_maintenance_ops(
+            &self.params,
+            block.header.height,
+            &block.transactions,
+        )
+        .map_err(StateError::BlockValidation)?;
+
         Ok(())
     }
 }

@@ -1020,7 +1020,11 @@ pub trait SumChainApi {
         epoch: u64,
     ) -> Result<Option<ValidatorSetRpcInfo>, jsonrpsee::types::ErrorObjectOwned>;
 
-    /// Get the proposer for a given height
+    /// The PROJECTED proposer of `height`, computed by the engine from the
+    /// current head state: exact up to head + 100 under the ratified
+    /// planned-maintenance profile (no schedule, cancel or membership change
+    /// can take effect sooner), a forecast beyond it. For an existing block the
+    /// consensus-verified proposer is the one its header names (`getBlock`).
     #[method(name = "validatorSet_getProposer")]
     async fn validator_set_get_proposer(
         &self,

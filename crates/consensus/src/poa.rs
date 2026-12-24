@@ -566,12 +566,15 @@ impl PoAEngine {
                 return [0u8; 32];
             }
         };
-        // Planned maintenance (#248): round robin over the proposer-eligible
-        // validators, read from the committed (head) state. Exact for
-        // `height = head + 1`, the height this node proposes and validates
-        // against; the 10,000-block notice and the 100-block cancel cutoff make
-        // it exact for every height up to `head + 100` too. Below the gate it is
-        // round robin over the set, exactly as before.
+        // Planned maintenance (#248): the PROJECTED proposer, round robin over
+        // the proposer-eligible validators read from the committed (head)
+        // state. It is what this node proposes and validates against at
+        // `head + 1`, and it is exact up to `head + projection_horizon` (100
+        // under the ratified profile; the assumptions are on
+        // `sumchain_state::validator_maintenance::projection_horizon`). It is
+        // not the consensus-verified proposer of an existing block, which is
+        // that block's header key, checked against its own parent state. Below
+        // the gate it is round robin over the set, exactly as before.
         let check = match self.proposer_check_at_head(height, &validators) {
             Ok(check) => check,
             Err(e) => {

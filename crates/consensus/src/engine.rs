@@ -77,7 +77,12 @@ pub trait ConsensusQuery: Send + Sync {
     /// Get the validator set
     fn validators(&self) -> Vec<[u8; 32]>;
 
-    /// Get the proposer for a given height
+    /// The PROJECTED proposer of `height`, computed from the current head
+    /// state. Under planned validator maintenance (#248) it is exact for
+    /// heights up to `head + projection_horizon` (100 under the ratified
+    /// profile; see `sumchain_state::validator_maintenance::projection_horizon`
+    /// for the assumptions) and a forecast beyond. For an existing block the
+    /// consensus-verified proposer is the key its header names.
     fn get_proposer(&self, height: BlockHeight) -> [u8; 32];
 
     /// Get the last finalized block height

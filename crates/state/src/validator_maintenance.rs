@@ -35,7 +35,7 @@ use sumchain_primitives::staking::{StakingOperation, StakingTxData};
 use sumchain_primitives::validator_maintenance::{
     ValidatorMaintenanceCancelV1, ValidatorMaintenanceV1,
 };
-use sumchain_primitives::{Address, BlockHeight};
+use sumchain_primitives::{Address, BlockHeight, SignedTransaction, TxInner, TxPayload};
 use sumchain_storage::cf;
 use sumchain_storage::exec_view::ExecutionView;
 use sumchain_wire::b0::codec::{DecodeError, Reader, Writer};
@@ -344,6 +344,33 @@ pub fn eligible_set(
     Ok(eligible)
 }
 
+/// How many heights past the head a proposer PROJECTED from the head state is
+/// exact: `min(notice, cancel_cutoff)`, which is 100 under
+/// the ratified profile.
+///
+/// A projection reads the head's post-state. It is not the consensus-verified
+/// proposer of a block: that is the key the block's header names, checked by
+/// header validation against the block's OWN parent state. The two agree for
+/// every height in `head + 1 ..= head + projection_horizon(params)`, because no
+/// block after the head can change `eligible(h)` for those heights:
+///
+/// * a schedule takes effect no sooner than `notice` blocks after inclusion;
+/// * a cancel is included at least `cancel_cutoff` blocks before its window
+///   starts;
+/// * a pruning overwrite only removes a window that has already ended;
+/// * membership is static (protocol v1's genesis list; the dormant dynamic
+///   membership wiring refuses this gate), and the gate and the profile are
+///   fixed by the chain parameters.
+///
+/// The projection assumes the head's chain stays canonical over the window: a
+/// reorg below the head, or any future membership or stake rule that takes
+/// effect inside the window, voids it. Past `head + horizon` a projection is
+/// a forecast only.
+pub fn projection_horizon(params: &ChainParams) -> u64 {
+    let p = Profile::of(params);
+    p.notice.min(p.cancel_cutoff)
+}
+
 /// What a block header's proposer is checked against. Built only here, so
 /// every header check goes through the maintenance rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -545,6 +572,41 @@ pub fn decode_operation(
         other => Err(StateError::InvalidOperation(format!(
             "{other:?} is not a maintenance operation"
         ))),
+    }
+}
+
+/// The planned-maintenance operation `tx` carries, if any: staking operation
+/// 11 or 12. The one classifier block validation and mempool admission share.
+pub fn maintenance_op_of(tx: &SignedTransaction) -> Option<StakingOperation> {
+    match &tx.inner {
+        TxInner::V2(v2) => match &v2.payload {
+            TxPayload::Staking(s) if s.operation.is_maintenance() => Some(s.operation),
+            _ => None,
+        },
+        TxInner::Legacy(_) => None,
+    }
+}
+
+/// Dormant refusal in block validation: below
+/// the gate, a block carrying staking operation 11 or 12 is invalid.
+/// Authoritative, checked in `BlockExecutor::validate_block` before anything
+/// executes, so import, the pre-unwind branch walk and the branch switch all
+/// refuse it. [`decode_operation`] refuses the same operations below the gate
+/// as the executor backstop, and mempool admission refuses them first.
+pub fn check_block_maintenance_ops(
+    params: &ChainParams,
+    height: BlockHeight,
+    txs: &[SignedTransaction],
+) -> std::result::Result<(), String> {
+    if gate_open(params, height) {
+        return Ok(());
+    }
+    match txs.iter().position(|t| maintenance_op_of(t).is_some()) {
+        Some(i) => Err(format!(
+            "planned-maintenance operation below its activation height: transaction {i} at \
+             height {height}"
+        )),
+        None => Ok(()),
     }
 }
 

@@ -2288,15 +2288,15 @@ impl Mempool {
     /// Nothing that a state could change (membership, sequence, notice,
     /// capacity) is refused here; execution decides those.
     fn check_maintenance_admission(&self, tx: &SignedTransaction) -> Result<()> {
+        if crate::validator_maintenance::maintenance_op_of(tx).is_none() {
+            return Ok(());
+        }
         let TxInner::V2(v2_tx) = &tx.inner else {
             return Ok(());
         };
         let TxPayload::Staking(staking) = &v2_tx.payload else {
             return Ok(());
         };
-        if !staking.operation.is_maintenance() {
-            return Ok(());
-        }
         let Some(ctx) = &self.maintenance_admission else {
             return Err(StateError::ValidatorMaintenanceNotActivated);
         };

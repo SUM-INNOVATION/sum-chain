@@ -1994,10 +1994,12 @@ impl SumChainApiServer for RpcServer {
     async fn get_validators(&self) -> std::result::Result<ValidatorSetInfo, jsonrpsee::types::ErrorObjectOwned> {
         let validators = self.consensus.validators();
         let current_height = self.consensus.current_height();
-        // The engine's own proposer rule rather than a copy of it: round robin
-        // over the proposer-eligible validators (#248; the set itself below the
-        // maintenance gate). An empty or duplicated set (which the engine
-        // refuses) is an error here instead of a division by zero.
+        // The engine's PROJECTED proposer rather than a copy of its rule: round
+        // robin over the proposer-eligible validators read from the current
+        // head state (#248; the set itself below the maintenance gate). It is
+        // a projection, not the consensus-verified signer of an existing block.
+        // An empty or duplicated set (which the engine refuses) is an error
+        // here instead of a division by zero.
         sumchain_primitives::proposer::check_validator_set(&validators)
             .map_err(|e| RpcError::Internal(e.to_string()))?;
         let current_proposer = self.consensus.get_proposer(current_height);
@@ -4271,6 +4273,8 @@ impl SumChainApiServer for RpcServer {
         &self,
         height: u64,
     ) -> std::result::Result<String, jsonrpsee::types::ErrorObjectOwned> {
+        // PROJECTED from the current head state by the engine (#248): exact up
+        // to head + 100 under the ratified profile, a forecast beyond it.
         let proposer = self.consensus.get_proposer(height);
         let address = Address::from_public_key(&proposer);
         Ok(address.to_base58())
