@@ -1,0 +1,257 @@
+name: Engine model check (verification only)
+
+# VERIFICATION ONLY. NOT FOR MERGE. It runs the bounded explicit-state model
+# check of a round engine over the ratified durable signer
+# (crates/finality-foundations/tests/engine_model_check.rs) on GitHub-hosted
+# runners, so the results name an exact source. Pattern: the signer model
+# check verification of 2026-10-21 (verify/signer-mc-3bcad1c4).
+#
+# Each job checks that every production file is identical to SOURCE_REV (the
+# only changes are the model test and this workflow), records the blobs of
+# the signer and model files, measures CPU, wall time and peak memory with
+# GNU time, enforces a wall limit (timeout) and a 13 GiB memory cap (a
+# watchdog on the search's resident set, below the runner's 15 GiB), and
+# uploads its logs. Read-only token; no secrets.
+#
+# Status: 0 = COMPLETED; 3 = INCOMPLETE (the search's own state or time cap);
+# 124 = INCOMPLETE (wall limit); a watchdog kill = INCOMPLETE; anything else
+# = FAILED. An INCOMPLETE run is never a pass.
+#
+# Triggers: a push to a verify/engine-mc-* branch (an authorized push; a
+# branch push also deploys a Pages preview), or
+# workflow_dispatch, which GitHub offers only once this file exists on the
+# default branch.
+
+on:
+  push:
+    branches: ["verify/engine-mc-*"]
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Run only this matrix entry (empty: all)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_REV: 8afcddc064d69056bf89e7c7bff283ff2e7125ce
+  MODEL_FILE: crates/finality-foundations/tests/engine_model_check.rs
+  MEM_CAP_KB: "13631488"
+
+jobs:
+  model-check:
+    name: ${{ matrix.check.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.check.job_minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        check:
+          # Smoke bounds (the unignored tests), in release.
+          - name: smoke
+            test: smoke_
+            exact: ""
+            bounds: SUMCHAIN_EMC_UNUSED=1
+            ignored: ""
+            limit_seconds: 1200
+            job_minutes: 40
+          # Positive controls: each MUST find a violation.
+          - name: control-f+1-n4
+            test: bounded_control_f_plus_one_n4
+            exact: --exact
+            bounds: SUMCHAIN_EMC_TIME_LIMIT_S=3300
+            ignored: --ignored
+            limit_seconds: 3600
+            job_minutes: 70
+          - name: control-skip-k2-n4
+            test: bounded_control_skip_k2_n4
+            exact: --exact
+            bounds: SUMCHAIN_EMC_TIME_LIMIT_S=3300
+            ignored: --ignored
+            limit_seconds: 3600
+            job_minutes: 70
+          - name: control-skip-k2-n2
+            test: bounded_control_skip_k2_n2
+            exact: --exact
+            bounds: SUMCHAIN_EMC_TIME_LIMIT_S=3300
+            ignored: --ignored
+            limit_seconds: 3600
+            job_minutes: 70
+          # The engine ignoring its lock, with the real signer: must hold.
+          - name: safety-root-n4
+            test: bounded_real_signer_under_lock_ignoring_engine_n4
+            exact: --exact
+            bounds: SUMCHAIN_EMC_TIME_LIMIT_S=19500
+            ignored: --ignored
+            limit_seconds: 19800
+            job_minutes: 350
+          # n = 2, f = 0.
+          - name: safety-n2-f0
+            test: bounded_safety_n2_f0
+            exact: --exact
+            bounds: SUMCHAIN_EMC_TIME_LIMIT_S=19500
+            ignored: --ignored
+            limit_seconds: 19800
+            job_minutes: 350
+          - name: liveness-n2-f0
+            test: bounded_liveness_n2_f0
+            exact: --exact
+            bounds: SUMCHAIN_EMC_TIME_LIMIT_S=19500
+            ignored: --ignored
+            limit_seconds: 19800
+            job_minutes: 350
+          # n = 4, f = 1, the Byzantine validator at each index.
+          - name: safety-n4-f1-byz3
+            test: bounded_safety_n4_f1
+            exact: --exact
+            bounds: SUMCHAIN_EMC_TIME_LIMIT_S=19500
+            ignored: --ignored
+            limit_seconds: 19800
+            job_minutes: 350
+          - name: safety-n4-f1-byz0
+            test: engine_model_check_from_env
+            exact: --exact
+            bounds: SUMCHAIN_EMC_NAME=safety-n4-f1-byz0 SUMCHAIN_EMC_N=4 SUMCHAIN_EMC_BYZ=0 SUMCHAIN_EMC_TIME_LIMIT_S=19500
+            ignored: --ignored
+            limit_seconds: 19800
+            job_minutes: 350
+          - name: safety-n4-f1-byz1
+            test: engine_model_check_from_env
+            exact: --exact
+            bounds: SUMCHAIN_EMC_NAME=safety-n4-f1-byz1 SUMCHAIN_EMC_N=4 SUMCHAIN_EMC_BYZ=1 SUMCHAIN_EMC_TIME_LIMIT_S=19500
+            ignored: --ignored
+            limit_seconds: 19800
+            job_minutes: 350
+          - name: safety-n4-f1-byz2
+            test: engine_model_check_from_env
+            exact: --exact
+            bounds: SUMCHAIN_EMC_NAME=safety-n4-f1-byz2 SUMCHAIN_EMC_N=4 SUMCHAIN_EMC_BYZ=2 SUMCHAIN_EMC_TIME_LIMIT_S=19500
+            ignored: --ignored
+            limit_seconds: 19800
+            job_minutes: 350
+          - name: liveness-n4-f1-silent
+            test: bounded_liveness_n4_f1_silent
+            exact: --exact
+            bounds: SUMCHAIN_EMC_TIME_LIMIT_S=19500
+            ignored: --ignored
+            limit_seconds: 19800
+            job_minutes: 350
+          - name: liveness-n4-f1-all
+            test: bounded_liveness_n4_f1_equivocating
+            exact: --exact
+            bounds: SUMCHAIN_EMC_TIME_LIMIT_S=19500
+            ignored: --ignored
+            limit_seconds: 19800
+            job_minutes: 350
+    steps:
+      # A job-level `if` cannot read `matrix`, so a dispatch with `only` set
+      # skips the other entries here, at step level. A skipped job states that
+      # it is not evidence for its check.
+      - name: Select
+        id: select
+        env:
+          EVENT: ${{ github.event_name }}
+          ONLY: ${{ inputs.only }}
+          NAME: ${{ matrix.check.name }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ] && [ -n "$ONLY" ] && [ "$ONLY" != "$NAME" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "SKIPPED by only=$ONLY: $NAME was not run; this job is NOT evidence for it" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+            echo "selected: $NAME"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.select.outputs.run == 'true'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Source identity
+        if: steps.select.outputs.run == 'true'
+        run: |
+          mkdir -p out
+          {
+            echo "commit $(git rev-parse HEAD); source $SOURCE_REV"
+            git merge-base --is-ancestor "$SOURCE_REV" HEAD
+            # Every production file is the source's; only the model and this
+            # workflow differ.
+            git diff --exit-code --stat "$SOURCE_REV" HEAD -- crates Cargo.toml Cargo.lock rust-toolchain.toml \
+              ":(exclude)$MODEL_FILE"
+            echo "crates/ (except $MODEL_FILE), Cargo.toml, Cargo.lock, rust-toolchain.toml identical to $SOURCE_REV"
+            for f in crates/finality-foundations/src/signer.rs \
+                     crates/finality-foundations/src/certificate.rs \
+                     crates/finality-foundations/src/encoding.rs \
+                     "$MODEL_FILE"; do
+              echo "blob $(git rev-parse "HEAD:$f") $f"
+            done
+          } | tee out/identity.txt
+
+      - name: Toolchain and runner
+        if: steps.select.outputs.run == 'true'
+        run: |
+          rustup show
+          {
+            rustc --version; cargo --version
+            echo "runner: ${{ runner.os }} ${{ runner.arch }} $(nproc) CPUs, $(free -g | awk '/Mem:/{print $2}') GiB"
+            echo "check: ${{ matrix.check.name }}; test ${{ matrix.check.test }}; bounds ${{ matrix.check.bounds }}; limit ${{ matrix.check.limit_seconds }} s; memory cap $MEM_CAP_KB KB; job timeout ${{ matrix.check.job_minutes }} min"
+          } | tee out/environment.txt
+          test -x /usr/bin/time
+
+      - name: Build (release)
+        if: steps.select.outputs.run == 'true'
+        run: |
+          cargo test --release --locked -p sumchain-finality-foundations \
+            --test engine_model_check --no-run --message-format=json > build.json
+          bin=$(jq -r 'select(.reason == "compiler-artifact" and .executable != null
+                       and .target.name == "engine_model_check") | .executable' build.json | tail -1)
+          test -x "$bin"
+          echo "BIN=$bin" >> "$GITHUB_ENV"
+
+      - name: Run ${{ matrix.check.name }}
+        if: steps.select.outputs.run == 'true'
+        run: |
+          set +e
+          env ${{ matrix.check.bounds }} /usr/bin/time -v -o out/time.txt \
+            timeout --signal=TERM ${{ matrix.check.limit_seconds }} \
+            "$BIN" ${{ matrix.check.test }} ${{ matrix.check.exact }} ${{ matrix.check.ignored }} --nocapture --test-threads=1 > out/run.log 2>&1 &
+          tpid=$!
+          killed=""
+          # Memory watchdog: the search is the process running "$BIN".
+          while kill -0 "$tpid" 2>/dev/null; do
+            spid=$(pgrep -n -f -- "$BIN ${{ matrix.check.test }}" || true)
+            rss=$( [ -n "$spid" ] && ps -o rss= -p "$spid" 2>/dev/null | tr -d ' ' || true)
+            if [ -n "$rss" ] && [ "$rss" -gt "$MEM_CAP_KB" ]; then
+              killed="memory cap $MEM_CAP_KB KB"; kill "$spid"
+            fi
+            sleep 5
+          done
+          wait "$tpid"; rc=$?
+          set -e
+          case $rc in
+            0) status=COMPLETED ;;
+            3) status="INCOMPLETE (the search's own cap)" ;;
+            124) status="INCOMPLETE (limit ${{ matrix.check.limit_seconds }} s reached)" ;;
+            *) status="FAILED (exit $rc)" ;;
+          esac
+          if [ -n "$killed" ]; then status="INCOMPLETE (killed: $killed)"; fi
+          {
+            echo "### ${{ matrix.check.name }} at $(git rev-parse HEAD) (source $SOURCE_REV)"
+            echo '```'
+            grep -E "^(engine model check|  violation:|positive control|INCOMPLETE|progress)|panicked|test result" out/run.log | tail -60 || true
+            grep -E "User time|System time|Elapsed|Maximum resident" out/time.txt || true
+            echo "exit $rc: $status"
+            echo '```'
+          } | tee out/summary.md >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
+      - name: Upload logs
+        if: always() && steps.select.outputs.run == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: engine-mc-${{ matrix.check.name }}
+          path: out/
+          retention-days: 90
