@@ -33,7 +33,15 @@ use sumchain_genesis::{ChainParams, Genesis, GenesisError};
 /// gate joins `activation_heights()` with its field id in the same change, and
 /// this list empties. `unallocated_gates_are_refused_at_genesis_load` keeps the
 /// exemption honest.
-const DECLARED_BUT_UNALLOCATED: &[&str] = &["registry_enabled_from_height"];
+///
+/// `validator_maintenance_enabled_from_height` is the planned-maintenance gate
+/// G (#248, dormant; provisional id 0x104c), on exactly the same terms:
+/// `ChainParams::refuse_unallocated_validator_maintenance` refuses it at every
+/// genesis document load, and at allocation it joins `activation_heights()`.
+const DECLARED_BUT_UNALLOCATED: &[&str] = &[
+    "registry_enabled_from_height",
+    "validator_maintenance_enabled_from_height",
+];
 
 /// A genesis that parses: two real validator keys and one real allocation.
 fn genesis(params: ChainParams) -> Genesis {
@@ -142,11 +150,15 @@ fn unallocated_gates_are_refused_at_genesis_load() {
         let mut params = ChainParams::default();
         match name {
             "registry_enabled_from_height" => params.registry_enabled_from_height = Some(1),
+            "validator_maintenance_enabled_from_height" => {
+                params.validator_maintenance_enabled_from_height = Some(1)
+            }
             other => panic!("no setter for the exempt gate {other}: add one beside its exemption"),
         }
         let g = genesis(params);
         match g.validate() {
-            Err(GenesisError::RegistryIngressNotAllocated { field }) => {
+            Err(GenesisError::RegistryIngressNotAllocated { field })
+            | Err(GenesisError::ValidatorMaintenanceNotAllocated { field }) => {
                 assert_eq!(field, name, "the refusal names the gate")
             }
             other => panic!("{name} set: a genesis document load must refuse it, got {other:?}"),

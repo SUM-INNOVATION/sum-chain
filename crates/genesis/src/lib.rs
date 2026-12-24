@@ -30,6 +30,13 @@ pub mod pool_topology;
 /// is below the 65,535 vote and certificate cap.
 pub const MAX_GENESIS_VALIDATORS: usize = 29_127;
 
+/// Planned validator maintenance (#248): the ratified minimum size of the
+/// governing validator set below which no maintenance window is admitted or
+/// honoured. The one definition: the genesis load rule (L2) and
+/// `sumchain_state::validator_maintenance` both read it. Provisional
+/// consensus-configuration id 0x2b00.
+pub const VALIDATOR_MAINTENANCE_MIN_ACTIVE: u64 = 7;
+
 /// Genesis configuration errors
 #[derive(Debug, Error)]
 pub enum GenesisError {
@@ -330,6 +337,23 @@ pub enum GenesisError {
     /// what the activation change applies in its place.
     #[error("registry_enabled_from_height = {gate} refused: {rule}")]
     RegistryGateLoadRule { gate: u64, rule: &'static str },
+
+    /// A planned-maintenance field (#248) is set, but the gate and its test
+    /// override are not allocated in any consensus-configuration schema this
+    /// binary writes. Every genesis document load refuses them
+    /// ([`ChainParams::refuse_unallocated_validator_maintenance`]).
+    #[error(
+        "{field} is set, but planned validator maintenance (#248) is not allocated in any \
+         consensus-configuration schema this binary writes (dormant, provisional): refused"
+    )]
+    ValidatorMaintenanceNotAllocated { field: &'static str },
+
+    /// A load-time rule for the planned-maintenance gate G (#248) fails.
+    /// Dormant: every genesis document load refuses the gate outright first
+    /// ([`GenesisError::ValidatorMaintenanceNotAllocated`]); these rules are
+    /// what the activation change applies in its place.
+    #[error("validator_maintenance_enabled_from_height = {gate} refused: {rule}")]
+    ValidatorMaintenanceLoadRule { gate: u64, rule: String },
 }
 
 pub type Result<T> = std::result::Result<T, GenesisError>;
@@ -3268,6 +3292,25 @@ pub struct ChainParams {
     /// limits. Never in a production binary: the limits are compiled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registry_test_limits: Option<(u32, u16)>,
+
+    /// Planned validator maintenance (#248, dormant): the activation gate G.
+    /// From G a validator may schedule (staking operation 11) and cancel
+    /// (operation 12) a bounded maintenance window, and a validator inside an
+    /// honoured window is skipped by proposer selection; below G a block
+    /// carrying either operation is invalid and proposer selection is exactly
+    /// round robin over the set. Not in `activation_heights()` and not
+    /// allocated in any consensus-configuration schema (provisional id
+    /// 0x104c), so a genesis document load refuses it if set
+    /// ([`ChainParams::refuse_unallocated_validator_maintenance`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_maintenance_enabled_from_height: Option<u64>,
+    /// Tests only (refused if set in a genesis): overrides the compiled #248
+    /// profile `(notice, max_window, cancel_cutoff, cooldown)` so an in-process
+    /// test can run whole windows quickly. The minimum validator count (7) and
+    /// the reserved fault slot (1) are never overridden. Never in a production
+    /// binary: the profile is compiled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator_maintenance_test_limits: Option<(u64, u64, u64, u64)>,
 }
 
 fn default_inference_verifier_unbonding_period_blocks() -> u64 {
@@ -3718,6 +3761,9 @@ impl Default for ChainParams {
             registry_min_timelock_blocks: None,
             registry_max_approval_window: None,
             registry_test_limits: None,
+            // Planned validator maintenance (#248): dormant, no gate.
+            validator_maintenance_enabled_from_height: None,
+            validator_maintenance_test_limits: None,
         }
     }
 }
@@ -3797,6 +3843,93 @@ impl ChainParams {
         ] {
             if set {
                 return Err(GenesisError::RegistryIngressNotAllocated { field });
+            }
+        }
+        Ok(())
+    }
+
+    /// Planned validator maintenance (#248) is dormant: refuse a genesis
+    /// document that sets the gate or the test-only profile override. Neither
+    /// is allocated in any consensus-configuration schema this binary writes,
+    /// so a genesis that set one would change block validity and proposer
+    /// selection without changing any digest.
+    ///
+    /// Called by [`Genesis::validate`], the check every genesis document load
+    /// runs, so no chain can set them. Not part of [`Self::validate`], so tests
+    /// that build a chain in memory with [`Genesis::new`] can model the
+    /// activation.
+    pub fn refuse_unallocated_validator_maintenance(&self) -> Result<()> {
+        for (field, set) in [
+            (
+                "validator_maintenance_enabled_from_height",
+                self.validator_maintenance_enabled_from_height.is_some(),
+            ),
+            (
+                "validator_maintenance_test_limits",
+                self.validator_maintenance_test_limits.is_some(),
+            ),
+        ] {
+            if set {
+                return Err(GenesisError::ValidatorMaintenanceNotAllocated { field });
+            }
+        }
+        Ok(())
+    }
+
+    /// Planned validator maintenance (#248): the load-time rules for the gate
+    /// G, checked in this order when G is set:
+    ///
+    /// * L1: the test-only profile override is never loaded;
+    /// * L2: the genesis validator list has at least
+    ///   [`VALIDATOR_MAINTENANCE_MIN_ACTIVE`] (7) entries: the load-time half
+    ///   of the deterministic refusal below seven;
+    /// * L3: `peer_protocol_declaration_required_from_height` is set and at
+    ///   most G, so a binary that predates the rule refuses the post-activation
+    ///   protocol explicitly;
+    /// * L4: `application_journal_enabled_from_height` is set and at most G,
+    ///   so every maintenance row is journal-reversible from its first write.
+    ///
+    /// L5 (G above the chain head on a node's first start with the gate) is the
+    /// activation-recording rule every new gate follows once it joins
+    /// `activation_heights()` in the allocation change.
+    ///
+    /// With G unset nothing else is required. DORMANT: every genesis document
+    /// load refuses the gate first
+    /// ([`Self::refuse_unallocated_validator_maintenance`]); the activation
+    /// change replaces that refusal with this check, and until then it is
+    /// called by tests only.
+    pub fn check_validator_maintenance_load_rules(&self, validator_count: usize) -> Result<()> {
+        let Some(gate) = self.validator_maintenance_enabled_from_height else {
+            return Ok(());
+        };
+        let refuse = |rule: String| Err(GenesisError::ValidatorMaintenanceLoadRule { gate, rule });
+        if self.validator_maintenance_test_limits.is_some() {
+            return refuse("L1: the test-only profile override is never loaded".to_string());
+        }
+        if (validator_count as u64) < VALIDATOR_MAINTENANCE_MIN_ACTIVE {
+            return refuse(format!(
+                "L2: the genesis validator list has {validator_count} entries; planned \
+                 maintenance needs at least {VALIDATOR_MAINTENANCE_MIN_ACTIVE}"
+            ));
+        }
+        match self.peer_protocol_declaration_required_from_height {
+            Some(p) if p <= gate => {}
+            _ => {
+                return refuse(
+                    "L3: peer_protocol_declaration_required_from_height must be set and at \
+                     most the maintenance gate"
+                        .to_string(),
+                )
+            }
+        }
+        match self.application_journal_enabled_from_height {
+            Some(j) if j <= gate => {}
+            _ => {
+                return refuse(
+                    "L4: application_journal_enabled_from_height must be set and at most the \
+                     maintenance gate"
+                        .to_string(),
+                )
             }
         }
         Ok(())
@@ -5121,6 +5254,8 @@ impl Genesis {
         // C5 registry ingress (#128): dormant, not allocated. First, so a
         // document that sets one hears this before any other rule.
         self.params.refuse_unallocated_registry_ingress()?;
+        // Planned validator maintenance (#248): dormant, not allocated.
+        self.params.refuse_unallocated_validator_maintenance()?;
 
         self.check_validator_rules()?;
 

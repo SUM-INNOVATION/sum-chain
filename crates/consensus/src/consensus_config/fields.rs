@@ -1824,6 +1824,11 @@ pub(crate) fn compute(genesis: &Genesis, policy: &SchemaPolicy) -> Result<Vec<Fi
         registry_min_timelock_blocks: _,
         registry_max_approval_window: _,
         registry_test_limits: _,
+        // Planned validator maintenance (#248, dormant): not projected; genesis
+        // refuses both if set. Provisional ids 0x104c (gate) and 0x2b00–0x2b08
+        // (profile constants, magics, schema version), allocated with #352.
+        validator_maintenance_enabled_from_height: _,
+        validator_maintenance_test_limits: _,
     } = params;
 
     put(0x0100, Value::U64(*max_block_bytes));
