@@ -930,6 +930,70 @@ async fn a_block_whose_ancestry_left_the_canonical_chain_below_its_transition_is
     assert_eq!(x.head().hash(), w.a3.hash());
 }
 
+/// Q2 capped at the fork point, from the other
+/// side. A side branch whose ancestry leaves the canonical chain AT the
+/// certified transition block (so it shares that block and the row it wrote)
+/// is governed by that row: the cap refuses only what lies below the
+/// transition, never a block whose own ancestry wrote the governing row.
+/// With [`a_block_whose_ancestry_left_the_canonical_chain_below_its_transition_is_not_governed`]
+/// this pins the cap on both sides.
+#[tokio::test]
+async fn a_side_branch_that_shares_the_certified_transition_is_governed_by_its_row() {
+    let w = fork();
+    let g = w.g.clone();
+    let on_a3 = || {
+        let mut b = Builder::new(&g, Some(builder_membership(4, 0)));
+        for blk in w.prefix.iter().chain([&w.a3]) {
+            b.follow(blk);
+        }
+        b
+    };
+    // Canonical: 1, 2, 3A (certified), 4A, 5A.
+    let mut a = on_a3();
+    let a4 = a.produce(Vec::new());
+    let a5 = a.produce(Vec::new());
+    // Side: 4C on 3A, then 5C on 4C, both by row[1]'s proposers.
+    let mut c = on_a3();
+    let c4 = c.draft(Vec::new(), 1);
+    assert_ne!(c4.hash(), a4.hash());
+    c.follow(&c4);
+    let c5 = c.produce(Vec::new());
+    assert_eq!(c.set_at(5), delegated_set());
+
+    let x = Node::new(&g, Some(rules(4, 0)));
+    for blk in w.prefix.iter().chain([&w.a3]) {
+        x.import(blk).await.unwrap();
+    }
+    certify(&x.db, &w.a3);
+    for blk in [&a4, &a5] {
+        x.import(blk).await.unwrap();
+    }
+    assert_eq!(x.head().hash(), a5.hash());
+
+    // 4C: its parent is canonical (3A), so its fork point is 3 = T.
+    let r = x.import(&c4).await;
+    assert!(r.is_ok(), "{r:?}");
+    // 5C: its parent is on a side branch; the walk finds the canonical
+    // ancestor 3A, the transition block itself. The cap min(3, 3) = 3 lets
+    // row[1] govern, and 5C, proposed under row[1], is accepted.
+    let r = x.import(&c5).await;
+    assert!(r.is_ok(), "{r:?}");
+    assert!(
+        [a5.hash(), c5.hash()].contains(&x.head().hash()),
+        "the head is one of the two height-5 blocks"
+    );
+
+    // Control: 5C re-signed by a member of the anchor (not row[1]'s proposer
+    // for height 5) is refused, so the set that governed 5C was row[1].
+    let mut by_anchor = c5.clone();
+    let outsider = anchor_keys()
+        .into_iter()
+        .find(|k| pk(k) != c5.header.proposer_pubkey)
+        .unwrap();
+    resign(&mut by_anchor, &outsider);
+    assert!(x.import(&by_anchor).await.is_err());
+}
+
 // ── restart: membership from the canonical head ─────────────────────────────
 
 #[tokio::test]
