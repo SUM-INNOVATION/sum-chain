@@ -63,11 +63,18 @@ const WAT: &str = r#"
 "#;
 
 const FEE: u128 = 1_000;
+/// Enough for a metered deploy of `WAT` (1,000,000 + 600 per code byte, #279)
+/// and within `max_contract_gas`, so the same transaction is admissible on
+/// both sides of the gate.
+const DEPLOY_GAS: u64 = 2_000_000;
 const FUNDS: u128 = 10_000_000;
 
 fn params(gate: Option<u64>) -> ChainParams {
     let mut p = ChainParams::with_contracts_enabled();
     p.contract_metering_enabled_from_height = gate;
+    // D5 (#279): the metering gate is a remediation gate, so peers must
+    // declare their protocol by its height.
+    p.peer_protocol_declaration_required_from_height = gate;
     p
 }
 
@@ -178,7 +185,7 @@ fn mixed_block() -> Vec<SignedTransaction> {
     let addr = first_contract(&deployer);
     let min = ChainParams::default().min_contract_gas;
     vec![
-        deploy_tx(&deployer, 0, "new", 1_000_000),
+        deploy_tx(&deployer, 0, "new", DEPLOY_GAS),
         call_tx(&deployer, 1, addr, "put", 1_000_000),
         call_tx(&deployer, 2, addr, "spin_10m", min),
     ]
@@ -211,7 +218,7 @@ fn at_the_gate_height_the_same_block_is_metered() {
     assert_eq!(
         at.statuses(),
         vec![TxStatus::Success, TxStatus::Success, TxStatus::Failed(5)],
-        "the unbounded loop runs out of gas once metered"
+        "once metered, the minimum gas limit does not even cover the call base"
     );
     assert_ne!(below.root, at.root);
     // Fees and nonces are unchanged by metering: every transaction pays.
@@ -222,7 +229,7 @@ fn at_the_gate_height_the_same_block_is_metered() {
     assert_eq!(contract_execution_mode(&params(Some(2)), 1), sumc_runtime::ExecutionMode::Unmetered);
     assert_eq!(
         contract_execution_mode(&params(Some(1)), 1),
-        sumc_runtime::ExecutionMode::MeteredV1Provisional
+        sumc_runtime::ExecutionMode::MeteredV1
     );
     assert_eq!(contract_execution_mode(&params(None), u64::MAX), sumc_runtime::ExecutionMode::Unmetered);
 }
@@ -230,7 +237,7 @@ fn at_the_gate_height_the_same_block_is_metered() {
 #[test]
 fn a_non_terminating_init_fails_the_deploy_with_todays_failure_semantics() {
     let (deployer, _) = keys();
-    let block = || vec![deploy_tx(&deployer, 0, "new_forever", 1_000_000)];
+    let block = || vec![deploy_tx(&deployer, 0, "new_forever", DEPLOY_GAS)];
     let a = run(params(Some(1)), block());
     assert_eq!(a.statuses(), vec![TxStatus::Failed(4)]);
     assert_eq!(a.code_records, 0, "no code row for a failed deploy");
@@ -245,7 +252,7 @@ fn a_non_terminating_call_fails_and_rolls_its_writes_back() {
     let addr = first_contract(&deployer);
     let block = |method: &str| {
         vec![
-            deploy_tx(&deployer, 0, "new", 1_000_000),
+            deploy_tx(&deployer, 0, "new", DEPLOY_GAS),
             call_tx(&deployer, 1, addr, method, 1_000_000),
         ]
     };
@@ -400,8 +407,8 @@ fn rpc_views_and_estimates_run_on_the_engine_of_the_next_block() {
     let gate = 100;
     let mode = |p: &ChainParams, tip| ContractExecutorState::local_execution_mode(p, tip);
     assert_eq!(mode(&params(Some(gate)), gate - 2), ExecutionMode::Unmetered);
-    assert_eq!(mode(&params(Some(gate)), gate - 1), ExecutionMode::MeteredV1Provisional);
-    assert_eq!(mode(&params(Some(gate)), gate), ExecutionMode::MeteredV1Provisional);
+    assert_eq!(mode(&params(Some(gate)), gate - 1), ExecutionMode::MeteredV1);
+    assert_eq!(mode(&params(Some(gate)), gate), ExecutionMode::MeteredV1);
     assert_eq!(mode(&params(None), u64::MAX), ExecutionMode::Unmetered);
 
     // Deploy below the gate; ask local (RPC) executors on the published state.
@@ -416,7 +423,7 @@ fn rpc_views_and_estimates_run_on_the_engine_of_the_next_block() {
         Hash::ZERO,
         *proposer.public_key().as_bytes(),
     );
-    let mut blk = Block::new(header, vec![deploy_tx(&deployer, 0, "new", 1_000_000)]);
+    let mut blk = Block::new(header, vec![deploy_tx(&deployer, 0, "new", DEPLOY_GAS)]);
     let exec = ex.execute_block(&blk, Hash::ZERO, &[]).unwrap();
     blk.header.state_root = exec.computed_root();
     let (executed, _sd, _cd) = exec.into_parts();
@@ -451,4 +458,43 @@ fn rpc_views_and_estimates_run_on_the_engine_of_the_next_block() {
     assert!(!view(&gated, gate - 2).contains(metering::OUT_OF_GAS_MESSAGE));
     let err = view(&gated, gate - 1);
     assert!(err.contains(metering::OUT_OF_GAS_MESSAGE), "{err}");
+}
+
+/// D2 (#279, ratified 2026-12-20): 10,000,000 per call, 80,000,000 per deploy,
+/// 100,000,000 per block. Each is admitted at its value and refused one gas
+/// above it.
+#[test]
+fn the_ratified_budgets_admit_their_limits_and_refuse_one_gas_more() {
+    let mut p = params(Some(1));
+    p.max_block_contract_gas = Some(100_000_000);
+    p.max_contract_deploy_gas = Some(80_000_000);
+    p.validate()
+        .expect("the ratified values are a valid configuration");
+    assert_eq!(p.max_contract_gas, 10_000_000);
+    assert_eq!(
+        sumchain_state::contract_deploy_gas_ceiling(&p, 1),
+        80_000_000
+    );
+    assert_eq!(block_contract_gas_budget(&p, 1), Some(100_000_000));
+
+    let (a, b) = (
+        KeyPair::from_bytes([0x61; 32]),
+        KeyPair::from_bytes([0x62; 32]),
+    );
+    // Ten full calls fill the block exactly; one gas more is refused.
+    let ten: Vec<_> = (0..10).map(|n| declared(&a, n, 10_000_000)).collect();
+    assert!(check_block_contract_gas(&p, 1, &ten).is_ok());
+    let mut over = ten.clone();
+    over.push(declared(&b, 0, 1));
+    assert!(check_block_contract_gas(&p, 1, &over).is_err());
+    // A full deploy and two full calls fill it too.
+    let mixed = vec![
+        deploy_tx(&a, 0, "new", 80_000_000),
+        declared(&b, 0, 10_000_000),
+        declared(&b, 1, 10_000_000),
+    ];
+    assert!(check_block_contract_gas(&p, 1, &mixed).is_ok());
+    let mut over = mixed.clone();
+    over.push(declared(&b, 2, 1));
+    assert!(check_block_contract_gas(&p, 1, &over).is_err());
 }

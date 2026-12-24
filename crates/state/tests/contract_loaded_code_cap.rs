@@ -29,13 +29,25 @@ const FUNDS: u128 = 100_000_000;
 /// four fit under it.
 const DATA: usize = 60 * 1024;
 
+/// The ratified deploy ceiling (#279, D2): a DATA-sized contract costs about
+/// 38M gas to deploy at 600 gas per code byte.
+const DEPLOY_CEILING: u64 = 80_000_000;
+
 fn cap() -> u64 {
     u64::from(metering::METERED_COST_SCHEDULE.max_block_loaded_code_bytes)
+}
+
+/// The 512-byte per-contract floor (#279, D8).
+fn floor() -> u64 {
+    u64::from(metering::METERED_COST_SCHEDULE.min_loaded_code_bytes)
 }
 
 fn params(gate: Option<u64>) -> ChainParams {
     let mut p = ChainParams::with_contracts_enabled();
     p.contract_metering_enabled_from_height = gate;
+    if gate.is_some() {
+        p.max_contract_deploy_gas = Some(DEPLOY_CEILING);
+    }
     p
 }
 
@@ -88,6 +100,18 @@ fn deploy_tx(kp: &KeyPair, nonce: u64, code: Vec<u8>) -> SignedTransaction {
 }
 
 fn deploy_tx_with_init(kp: &KeyPair, nonce: u64, code: Vec<u8>, init: &str) -> SignedTransaction {
+    deploy_tx_with(kp, nonce, code, init, DEPLOY_CEILING)
+}
+
+/// A deploy declaring `gas_limit`: the ceiling above the gate, `max_contract_gas`
+/// below it.
+fn deploy_tx_with(
+    kp: &KeyPair,
+    nonce: u64,
+    code: Vec<u8>,
+    init: &str,
+    gas_limit: u64,
+) -> SignedTransaction {
     signed(
         kp,
         nonce,
@@ -96,7 +120,7 @@ fn deploy_tx_with_init(kp: &KeyPair, nonce: u64, code: Vec<u8>, init: &str) -> S
             init_method: init.to_string(),
             init_args: vec![],
             value: 0,
-            gas_limit: ChainParams::default().max_contract_gas,
+            gas_limit,
         }),
     )
 }
@@ -174,9 +198,10 @@ fn deploys_and_distinct_called_contracts_are_counted_once() {
         deploy_tx(&k, 3, vec![0u8; 7]),
         transfer(&k, 4), // not contract code
     ];
+    // Each loaded contract counts at least the 512-byte floor.
     assert_eq!(
         loaded_code_bytes(&txs, lookup(&parent)).unwrap(),
-        100 + 40 + 7
+        3 * floor()
     );
 }
 
@@ -190,7 +215,7 @@ fn a_contract_absent_from_the_parent_state_adds_nothing() {
     ];
     assert_eq!(
         loaded_code_bytes(&txs, lookup(&HashMap::new())).unwrap(),
-        11
+        floor()
     );
 }
 
@@ -224,14 +249,14 @@ fn the_proposer_skips_what_does_not_fit_and_keeps_the_rest() {
         Address::new([2u8; 20]),
         Address::new([3u8; 20]),
     );
-    let parent = HashMap::from([(a, cap() - 10), (b, 20), (c, 5)]);
+    let parent = HashMap::from([(a, cap() - 2 * floor()), (b, 3 * floor()), (c, 5)]);
     let (x, y, z) = (caller(), deployer(), proposer());
     let txs = vec![
-        call_tx(&x, 0, a), // fits: 10 left
-        call_tx(&y, 0, b), // 20 does not fit: skipped
+        call_tx(&x, 0, a), // fits: two floors left
+        call_tx(&y, 0, b), // three floors do not fit: skipped
         transfer(&y, 1),   // y's later nonce: skipped with it
         transfer(&z, 0),   // not contract code: kept
-        call_tx(&z, 1, c), // fits: 5 left
+        call_tx(&z, 1, c), // 5 bytes count one floor: fits, one floor left
         call_tx(&x, 1, a), // already loaded: free
     ];
     let hashes = |v: &[SignedTransaction]| v.iter().map(|t| t.hash()).collect::<Vec<_>>();
@@ -289,12 +314,21 @@ fn chain_with_five_contracts_and_db(
     fund(&db, &caller(), FUNDS);
     let pk = *proposer().public_key().as_bytes();
     let d = deployer();
+    // Heights 1 and 2: metered (the ceiling) when the gate is open by then,
+    // unmetered (`max_contract_gas`) otherwise.
+    let gas = if gate.is_some_and(|g| g <= 1) {
+        DEPLOY_CEILING
+    } else {
+        ChainParams::default().max_contract_gas
+    };
     let receipts = publish_block(
         &state,
         &ex,
         1,
         &pk,
-        (0..3).map(|n| deploy_tx(&d, n, code(n as u8))).collect(),
+        (0..3)
+            .map(|n| deploy_tx_with(&d, n, code(n as u8), "new", gas))
+            .collect(),
         &[],
     );
     assert!(
@@ -306,7 +340,9 @@ fn chain_with_five_contracts_and_db(
         &ex,
         2,
         &pk,
-        (3..5).map(|n| deploy_tx(&d, n, code(n as u8))).collect(),
+        (3..5)
+            .map(|n| deploy_tx_with(&d, n, code(n as u8), "new", gas))
+            .collect(),
         &[],
     );
     assert!(
@@ -703,4 +739,192 @@ fn cache_capacity_changes_no_outcome() {
         compiled_none > compiled_default,
         "the empty cache compiled again: {compiled_none} vs {compiled_default}"
     );
+}
+
+// ── the 512-byte floor and the exact cap (#279, D8, ratified 2026-12-20) ───
+
+#[test]
+fn the_floor_raises_small_contracts_and_leaves_larger_ones() {
+    assert_eq!(floor(), 512);
+    let k = caller();
+    let a = Address::new([1u8; 20]);
+    for (len, counted) in [
+        (1u64, 512u64),
+        (511, 512),
+        (512, 512),
+        (513, 513),
+        (60_000, 60_000),
+    ] {
+        let parent = HashMap::from([(a, len)]);
+        assert_eq!(
+            loaded_code_bytes(&[call_tx(&k, 0, a)], lookup(&parent)).unwrap(),
+            counted,
+            "call of a {len}-byte contract"
+        );
+        assert_eq!(
+            loaded_code_bytes(
+                &[deploy_tx(&k, 0, vec![0u8; len as usize])],
+                lookup(&HashMap::new())
+            )
+            .unwrap(),
+            counted,
+            "deploy of {len} bytes"
+        );
+    }
+}
+
+/// A distinct address per index.
+fn nth(i: u64) -> Address {
+    let mut b = [0xaau8; 20];
+    b[..8].copy_from_slice(&i.to_be_bytes());
+    Address::new(b)
+}
+
+#[test]
+fn many_tiny_contracts_are_held_to_cap_over_floor_distinct_loads() {
+    let p = params(Some(1));
+    let n = cap() / floor();
+    assert_eq!(n, 512);
+    // 513 contracts of 64 bytes: 32 KiB of code, far below the cap by bytes.
+    let parent: HashMap<Address, u64> = (0..=n).map(|i| (nth(i), 64)).collect();
+    assert!((n + 1) * 64 < cap());
+    let k = caller();
+    let calls = |m: u64| (0..m).map(|i| call_tx(&k, i, nth(i))).collect::<Vec<_>>();
+
+    assert_eq!(
+        loaded_code_bytes(&calls(n), lookup(&parent)).unwrap(),
+        cap()
+    );
+    assert!(check_block_loaded_code(&p, 1, &calls(n), lookup(&parent)).is_ok());
+    let err = check_block_loaded_code(&p, 1, &calls(n + 1), lookup(&parent)).unwrap_err();
+    assert!(err.contains("cap"), "{err}");
+
+    // A proposer keeps exactly 512 of the 513.
+    let kept = select_within_block_loaded_code(&p, 1, calls(n + 1), lookup(&parent));
+    assert_eq!(kept.len() as u64, n);
+    assert!(check_block_loaded_code(&p, 1, &kept, lookup(&parent)).is_ok());
+
+    // Calling an already-loaded contract again adds nothing.
+    let mut again = calls(n);
+    again.push(call_tx(&k, n, nth(0)));
+    assert!(check_block_loaded_code(&p, 1, &again, lookup(&parent)).is_ok());
+}
+
+#[test]
+fn a_deploy_of_exactly_the_cap_fits_the_measure_and_one_byte_more_does_not() {
+    let p = params(Some(1));
+    let d = deployer();
+    let none = HashMap::new();
+    let at = deploy_tx(&d, 0, vec![0u8; cap() as usize]);
+    assert!(check_block_loaded_code(&p, 1, &[at], lookup(&none)).is_ok());
+    let over = deploy_tx(&d, 0, vec![0u8; cap() as usize + 1]);
+    let err = check_block_loaded_code(&p, 1, &[over], lookup(&none)).unwrap_err();
+    assert!(err.contains("cap"), "{err}");
+}
+
+#[test]
+fn a_cap_sized_deploy_passes_the_cap_and_fails_on_gas_before_compiling() {
+    // 1,000,000 + 600 × 262,144 = 158,286,400 gas, above the 80M ceiling: the
+    // deploy is charged out of gas before anything is compiled.
+    assert_eq!(
+        metering::METERED_COST_SCHEDULE.deploy_cost(cap() as usize),
+        158_286_400
+    );
+    let (state, db, _dir, ex) = setup_with_params(params(Some(1)));
+    fund(&db, &deployer(), FUNDS);
+    let pk = *proposer().public_key().as_bytes();
+    let d = deployer();
+    let before = ex.contract_metered_compiled_bytes();
+    let receipts = publish_block(
+        &state,
+        &ex,
+        1,
+        &pk,
+        vec![deploy_tx(&d, 0, vec![0u8; cap() as usize])],
+        &[],
+    );
+    assert_eq!(receipts.len(), 1);
+    assert_ne!(receipts[0].status, TxStatus::Success, "{receipts:?}");
+    assert_eq!(
+        ex.contract_metered_compiled_bytes(),
+        before,
+        "nothing compiled"
+    );
+
+    // One byte more: the block is refused before anything executes.
+    let root = state.state_root();
+    let over = block(2, vec![deploy_tx(&d, 1, vec![0u8; cap() as usize + 1])]);
+    match ex.execute_block(&over, root, &[]) {
+        Err(StateError::BlockValidation(m)) => assert!(m.contains("cap"), "{m}"),
+        Err(e) => panic!("wrong refusal: {e}"),
+        Ok(_) => panic!("an over-cap deploy executed"),
+    }
+    assert_eq!(state.state_root(), root);
+}
+
+/// A distinct minimal contract (its `get` returns `i`).
+fn tiny_code(i: u32) -> Vec<u8> {
+    wat::parse_str(format!(
+        r#"(module
+  (memory (export "memory") 1)
+  (func (export "alloc") (param i32) (result i32) (i32.const 1024))
+  (func (export "new") (param i32 i32) (result i32) (i32.const 0))
+  (func (export "get") (param i32 i32) (result i32) (i32.const {i})))"#
+    ))
+    .unwrap()
+}
+
+#[test]
+fn the_cold_cache_worst_case_block_compiles_512_tiny_contracts_and_no_more() {
+    // The worst case the floor allows: cap ÷ floor distinct tiny contracts, all
+    // cache misses on a cold node. Deployed over four blocks first.
+    let (state, db, _dir, ex) = setup_with_params(params(Some(1)));
+    fund(&db, &deployer(), FUNDS);
+    fund(&db, &caller(), FUNDS);
+    let pk = *proposer().public_key().as_bytes();
+    let d = deployer();
+    let n = (cap() / floor()) as u32;
+    // Their lengths differ by a byte (the constant's encoding); all are below
+    // the floor.
+    let tiny: u64 = (0..n).map(|i| tiny_code(i).len() as u64).sum();
+    assert!((0..=n).all(|i| (tiny_code(i).len() as u64) < floor()));
+    for b in 0..4u32 {
+        let txs = (b * 128..(b + 1) * 128)
+            .map(|i| deploy_tx(&d, u64::from(i), tiny_code(i)))
+            .collect();
+        let receipts = publish_block(&state, &ex, 1 + u64::from(b), &pk, txs, &[]);
+        assert!(receipts.iter().all(|r| r.status == TxStatus::Success));
+    }
+    let addrs: Vec<Address> = (0..=n)
+        .map(|i| ContractExecutor::compute_address(&d.address(), u64::from(i)))
+        .collect();
+    // A 513th contract, deployed in its own block.
+    let receipts = publish_block(
+        &state,
+        &ex,
+        5,
+        &pk,
+        vec![deploy_tx(&d, u64::from(n), tiny_code(n))],
+        &[],
+    );
+    assert_eq!(receipts[0].status, TxStatus::Success);
+
+    let cold = sumchain_state::BlockExecutor::new(state.clone(), db.clone(), params(Some(1)));
+    let (compiled, measure, statuses) =
+        compiled_against_measure(&state, &db, &cold, 6, calls(&addrs[..n as usize]));
+    assert!(
+        statuses.iter().all(|s| *s == TxStatus::Success),
+        "{statuses:?}"
+    );
+    assert_eq!(measure, cap(), "512 distinct loads count 512 floors");
+    assert_eq!(compiled, tiny, "every load compiled once, on a miss");
+    assert_eq!(cold.contract_metered_cache_usage().0, n as usize);
+
+    // The 513th distinct contract in the same block is over the cap.
+    let root = state.state_root();
+    match cold.execute_block(&block(6, calls(&addrs)), root, &[]) {
+        Err(StateError::BlockValidation(m)) => assert!(m.contains("cap"), "{m}"),
+        Err(e) => panic!("wrong refusal: {e}"),
+        Ok(_) => panic!("513 distinct loads executed"),
+    }
 }
