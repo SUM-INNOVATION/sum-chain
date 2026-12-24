@@ -521,6 +521,16 @@ pub struct RegistryAdmission {
     pub current_height: Arc<AtomicU64>,
 }
 
+/// Planned validator maintenance (#248, dormant): what admission needs to
+/// refuse staking operations 11 and 12 while `current_height + 1 < G`.
+/// Without it, both are refused at every height (fail-closed), exactly as the
+/// C5 registry operations are.
+#[derive(Clone)]
+pub struct MaintenanceAdmission {
+    pub params: Arc<ChainParams>,
+    pub current_height: Arc<AtomicU64>,
+}
+
 /// Transaction mempool
 pub struct Mempool {
     /// All transactions by hash
@@ -558,6 +568,8 @@ pub struct Mempool {
     refuse_contract_transactions: AtomicBool,
     /// C5 registry ingress (dormant): see [`RegistryAdmission`].
     registry_admission: Option<RegistryAdmission>,
+    /// Planned validator maintenance (dormant): see [`MaintenanceAdmission`].
+    maintenance_admission: Option<MaintenanceAdmission>,
     /// Optional inclusion policy context. `None` in tests and in paths that
     /// construct a bare pool; a production node wires it via
     /// [`Mempool::with_inclusion_policy`], and nothing below is enforced
@@ -1257,6 +1269,7 @@ impl Mempool {
             signature_admission: None,
             refuse_contract_transactions: AtomicBool::new(false),
             registry_admission: None,
+            maintenance_admission: None,
             inclusion_policy: None,
             sponsored_in_flight: RwLock::new(HashMap::new()),
             messaging_quota_admission: None,
@@ -1499,6 +1512,9 @@ impl Mempool {
         let education_key = self.check_education_admission(&tx)?;
         // C5 registry ingress (dormant): R<A> at admission.
         self.check_registry_admission(&tx)?;
+        // Planned validator maintenance (#248, dormant): below the gate, or
+        // with no admission context, staking operations 11 and 12 are refused.
+        self.check_maintenance_admission(&tx)?;
         // BR1 beacon (#125) admission: deterministically reject beacon payloads
         // while the subprotocol is gate-closed (the default; fail-closed pending
         // #127). No-op for any non-beacon payload.
@@ -2256,6 +2272,44 @@ impl Mempool {
             }
         }
         Ok(())
+    }
+
+    /// Planned validator maintenance (dormant): wire the admission context.
+    pub fn with_maintenance_admission(mut self, admission: MaintenanceAdmission) -> Self {
+        self.maintenance_admission = Some(admission);
+        self
+    }
+
+    /// Planned validator maintenance (#248): refuse staking operation 11 or 12
+    /// with [`StateError::ValidatorMaintenanceNotActivated`] while the next
+    /// block (`current_height + 1`) is below the gate, or when no admission
+    /// context is wired. From the gate, refuse a payload that can never decode
+    /// as permanently unincludable: that is a property of the bytes alone.
+    /// Nothing that a state could change (membership, sequence, notice,
+    /// capacity) is refused here; execution decides those.
+    fn check_maintenance_admission(&self, tx: &SignedTransaction) -> Result<()> {
+        let TxInner::V2(v2_tx) = &tx.inner else {
+            return Ok(());
+        };
+        let TxPayload::Staking(staking) = &v2_tx.payload else {
+            return Ok(());
+        };
+        if !staking.operation.is_maintenance() {
+            return Ok(());
+        }
+        let Some(ctx) = &self.maintenance_admission else {
+            return Err(StateError::ValidatorMaintenanceNotActivated);
+        };
+        let next = ctx.current_height.load(Ordering::Relaxed).saturating_add(1);
+        match crate::validator_maintenance::decode_operation(&ctx.params, next, staking) {
+            Ok(_) => Ok(()),
+            Err(StateError::ValidatorMaintenanceNotActivated) => {
+                Err(StateError::ValidatorMaintenanceNotActivated)
+            }
+            Err(e) => Err(StateError::TransactionPermanentlyUnincludable(format!(
+                "the maintenance payload can never decode: {e}"
+            ))),
+        }
     }
 
     /// C1/ComputePool (#130) admission. `Ok(())` for any non-ComputePool payload.

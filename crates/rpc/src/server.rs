@@ -1994,12 +1994,13 @@ impl SumChainApiServer for RpcServer {
     async fn get_validators(&self) -> std::result::Result<ValidatorSetInfo, jsonrpsee::types::ErrorObjectOwned> {
         let validators = self.consensus.validators();
         let current_height = self.consensus.current_height();
-        // The same round-robin rule consensus uses, rather than a copy of it. An
-        // empty or duplicated set (which the engine refuses) is an error here
-        // instead of a division by zero.
-        let current_proposer =
-            sumchain_primitives::proposer::round_robin_proposer(current_height, &validators)
-                .map_err(|e| RpcError::Internal(e.to_string()))?;
+        // The engine's own proposer rule rather than a copy of it: round robin
+        // over the proposer-eligible validators (#248; the set itself below the
+        // maintenance gate). An empty or duplicated set (which the engine
+        // refuses) is an error here instead of a division by zero.
+        sumchain_primitives::proposer::check_validator_set(&validators)
+            .map_err(|e| RpcError::Internal(e.to_string()))?;
+        let current_proposer = self.consensus.get_proposer(current_height);
         // Present by construction: the proposer is drawn from `validators`.
         let proposer_index = validators
             .iter()

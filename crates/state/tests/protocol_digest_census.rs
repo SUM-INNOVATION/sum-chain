@@ -120,6 +120,36 @@ const EXCLUDED: &[(&str, &str)] = &[
          layout, folded into no root while dormant; written only through \
          execute_registry_ingress, which no transaction decode reaches",
     ),
+    // ── Dormant #248 planned maintenance. Every reader sits past
+    //    validator_maintenance_enabled_from_height, which every genesis load
+    //    refuses; the allocation change commits the profile values to the
+    //    consensus configuration (provisional ids 0x2b00–0x2b08).
+    (
+        "MIN_ACTIVE_VALIDATORS",
+        "dormant #248 minimum validator set (7, ratified); read only past validator_maintenance_enabled_from_height, which every genesis load refuses; the allocation change commits it (provisional id 0x2b00)",
+    ),
+    (
+        "MAX_WINDOW_BLOCKS",
+        "dormant #248 maximum window (1,200, ratified); read only past validator_maintenance_enabled_from_height, which every genesis load refuses; the allocation change commits it (provisional id 0x2b02)",
+    ),
+    (
+        "ROW_PREFIX",
+        "cf::STATE key prefix vmnt/ of the dormant #248 maintenance rows; storage \
+         layout, folded into no root; written only through validator_maintenance::apply, \
+         reached only past the refused gate",
+    ),
+    (
+        "WINDOW_PREFIX",
+        "cf::STATE key prefix vmnt/w/ of the dormant #248 window rows; storage layout",
+    ),
+    (
+        "NEXT_SEQUENCE_PREFIX",
+        "cf::STATE key prefix vmnt/n/ of the dormant #248 next-sequence rows; storage layout",
+    ),
+    (
+        "LAST_END_PREFIX",
+        "cf::STATE key prefix vmnt/e/ of the dormant #248 last-end rows; storage layout",
+    ),
     // ── Node-local snapshot artefacts. `snapshot.rs` states snapshots are
     //    "node-local artefacts — never hashed into a block".
     ("SNAPSHOT_VERSION", "node-local snapshot artefact"),

@@ -99,17 +99,36 @@ impl StakingExecutor {
         )
     }
 
-    /// Execute a staking operation from transaction data
+    /// Execute a staking operation from transaction data.
+    ///
+    /// `chain_id` is the transaction's (equal to the chain's, checked by
+    /// `validate_tx`) and `validators` is the governing validator set of the
+    /// block. Only the planned-maintenance operations (11, 12; #248) read them.
     #[allow(clippy::too_many_arguments)]
     pub fn execute(
         view: &mut ExecutionView<'_, '_>,
         params: &ChainParams,
+        chain_id: u64,
         sender: &Address,
         staking_data: &StakingTxData,
         proposer: &Address,
         fee: Balance,
         block_height: BlockHeight,
+        validators: &[[u8; 32]],
     ) -> Result<StakingExecutionResult> {
+        if staking_data.operation.is_maintenance() {
+            return Self::execute_maintenance(
+                view,
+                params,
+                chain_id,
+                sender,
+                staking_data,
+                proposer,
+                fee,
+                block_height,
+                validators,
+            );
+        }
 
         // Deduct fee from sender first
         Self::deduct_fee(view, sender, fee, proposer)?;
@@ -146,6 +165,10 @@ impl StakingExecutor {
             StakingOperation::WithdrawUnbonded => {
                 Self::execute_withdraw_unbonded(view, sender, &staking_data.data, block_height)
             }
+            // Planned maintenance is dispatched above, before the fee.
+            StakingOperation::ScheduleMaintenance | StakingOperation::CancelMaintenance => {
+                unreachable!("maintenance operations return before the fee is deducted")
+            }
             // Slashing operations
             StakingOperation::SubmitEvidence => {
                 // From the refusal gate on, the whole operation is refused,
@@ -159,6 +182,38 @@ impl StakingExecutor {
                 }
                 Self::execute_submit_evidence(view, params, &staking_data.data, block_height)
             }
+        }
+    }
+
+    /// Planned maintenance (#248): operations 11 and 12.
+    ///
+    /// Below the gate, and for an undecodable payload, this is an error before
+    /// anything is written: the block carrying it is invalid (M0/C0, M1/C1).
+    /// Otherwise the fee is charged and the account nonce advances EXACTLY
+    /// once whatever the outcome: [`Self::deduct_fee`] advances it only when
+    /// the fee is non-zero, so it is advanced here when the fee is zero. A
+    /// semantic refusal is a failed receipt and writes no maintenance row.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_maintenance(
+        view: &mut ExecutionView<'_, '_>,
+        params: &ChainParams,
+        chain_id: u64,
+        sender: &Address,
+        staking_data: &StakingTxData,
+        proposer: &Address,
+        fee: Balance,
+        block_height: BlockHeight,
+        validators: &[[u8; 32]],
+    ) -> Result<StakingExecutionResult> {
+        use crate::validator_maintenance as vm;
+        let op = vm::decode_operation(params, block_height, staking_data)?;
+        Self::deduct_fee(view, sender, fee, proposer)?;
+        if fee == 0 {
+            StateManager::v_increment_nonce(view, sender)?;
+        }
+        match vm::apply(view, params, chain_id, sender, validators, block_height, op)? {
+            Ok(()) => Ok(StakingExecutionResult::success()),
+            Err(refusal) => Ok(StakingExecutionResult::failure(refusal.to_string())),
         }
     }
 

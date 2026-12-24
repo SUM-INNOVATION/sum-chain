@@ -267,6 +267,18 @@ impl PoAEngine {
             .validator_pubkeys()
             .map_err(|e| ConsensusError::Genesis(e.to_string()))?;
         check_protocol_v1(genesis)?;
+        // Planned maintenance (#248) reads each block's parent state for its
+        // proposer rule; the dormant G5 arrival path (`membership.rs`) checks
+        // proposers before any parent state exists and has no maintenance
+        // rule. The two do not compose yet, so the combination is refused
+        // rather than run with one of them silently inexact.
+        if genesis.params.validator_maintenance_enabled_from_height.is_some() {
+            return Err(ConsensusError::Genesis(
+                "planned validator maintenance (#248) and the dormant G5 validator-set wiring \
+                 (#351) do not compose yet; refusing the combination"
+                    .to_string(),
+            ));
+        }
         let membership = crate::membership::build(&db, &genesis_validators, rules)?;
         Self::construct(db, state, mempool, genesis, validator_key, Some(membership))
     }
@@ -291,6 +303,10 @@ impl PoAEngine {
         // node's other startup checks.
         sumchain_state::registry_ingress::check_registry_freeze_in_db(&db, &genesis.params)
             .map_err(ConsensusError::Genesis)?;
+        // Planned maintenance (#248, dormant): maintenance rows with the gate
+        // unset are refused, never adopted or ignored.
+        sumchain_state::validator_maintenance::refuse_rows_while_dormant(&genesis.params, &db)
+            .map_err(|e| ConsensusError::Genesis(e.to_string()))?;
         let executor = BlockExecutor::new(state.clone(), db.clone(), genesis.params.clone());
         let executor = Arc::new(match &membership {
             None => executor,
@@ -550,12 +566,47 @@ impl PoAEngine {
                 return [0u8; 32];
             }
         };
-        sumchain_primitives::proposer::round_robin_proposer(height, &validators).unwrap_or_else(
-            |e| {
+        // Planned maintenance (#248): round robin over the proposer-eligible
+        // validators, read from the committed (head) state. Exact for
+        // `height = head + 1`, the height this node proposes and validates
+        // against; the 10,000-block notice and the 100-block cancel cutoff make
+        // it exact for every height up to `head + 100` too. Below the gate it is
+        // round robin over the set, exactly as before.
+        let check = match self.proposer_check_at_head(height, &validators) {
+            Ok(check) => check,
+            Err(e) => {
+                warn!("no proposer for height {height}: {e}");
+                return [0u8; 32];
+            }
+        };
+        match check.expected(height) {
+            Ok(Some(proposer)) => proposer,
+            Ok(None) => [0u8; 32],
+            Err(e) => {
                 warn!("no proposer for height {height}: {e}");
                 [0u8; 32]
-            },
+            }
+        }
+    }
+
+    /// The planned-maintenance proposer check (#248) for `height` over `set`,
+    /// read from the committed state: the post-state of the canonical head.
+    fn proposer_check_at_head(
+        &self,
+        height: BlockHeight,
+        set: &[[u8; 32]],
+    ) -> Result<sumchain_state::validator_maintenance::ProposerCheck> {
+        let db = &self.db;
+        let get = |k: &[u8]| -> sumchain_state::Result<Option<Vec<u8>>> {
+            Ok(db.get(sumchain_storage::cf::STATE, k)?)
+        };
+        sumchain_state::validator_maintenance::ProposerCheck::at_parent_state(
+            height,
+            set,
+            &self.params,
+            &get,
         )
+        .map_err(ConsensusError::State)
     }
 
     /// Check the stored validator-set history at startup.
@@ -1813,8 +1864,28 @@ impl PoAEngine {
                 MAX_REORG_WALK,
             )?,
         };
+        // Planned maintenance (#248): the proposer rule reads the post-state of
+        // the block's parent. The committed state IS that state when the
+        // parent is the canonical head; otherwise the parent state does not
+        // exist here (a side branch is never executed at arrival, #269), so
+        // the check is the exact one below the gate and membership-only from
+        // it, and the branch switch checks the block exactly on its own
+        // reconstructed parent before it is ever adopted.
+        let parent_is_head = match (self.best_block.read().as_ref(), parent.as_ref()) {
+            (Some(best), Some(p)) => best.hash() == p.hash(),
+            _ => false,
+        };
+        let proposers = if parent_is_head {
+            self.proposer_check_at_head(height, &active_validators)?
+        } else {
+            sumchain_state::validator_maintenance::ProposerCheck::without_parent_state(
+                height,
+                &active_validators,
+                &self.params,
+            )
+        };
         self.executor
-            .validate_block(&block, parent.as_ref(), &active_validators)?;
+            .validate_block(&block, parent.as_ref(), &proposers)?;
 
         // ── classify BEFORE executing ───────────────────────────────────────
         //

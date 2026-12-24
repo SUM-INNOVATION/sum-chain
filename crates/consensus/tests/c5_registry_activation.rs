@@ -5,6 +5,7 @@
 //! The registry gate A, T_min and W are test-only values, set directly on the test's chain parameters (a genesis refuses them). All keys are
 //! synthetic.
 
+use sumchain_state::validator_maintenance::ProposerCheck;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -2286,7 +2287,7 @@ async fn gate_unset_block_validity_refuses_8_and_9_at_every_height_word_for_word
                 assert_eq!(blk.height(), height);
                 let err = b
                     .executor
-                    .validate_block(&blk, Some(&b.head), &b.validators)
+                    .validate_block(&blk, Some(&b.head), &ProposerCheck::round_robin_over(&b.validators))
                     .unwrap_err()
                     .to_string();
                 assert_eq!(err, below_a_message(index, height), "{which} at {height}");
@@ -2409,7 +2410,7 @@ async fn below_a_and_at_a_the_refusals_are_word_for_word() {
         assert_eq!(blk.height(), A - 1);
         let err = b
             .executor
-            .validate_block(&blk, Some(&b.head), &b.validators)
+            .validate_block(&blk, Some(&b.head), &ProposerCheck::round_robin_over(&b.validators))
             .unwrap_err()
             .to_string();
         assert_eq!(err, below_a_message(0, A - 1), "{which}");
@@ -2432,12 +2433,12 @@ async fn below_a_and_at_a_the_refusals_are_word_for_word() {
     let at_cap = b.signed_next(ops[..cap as usize].to_vec());
     assert_eq!(at_cap.height(), A);
     b.executor
-        .validate_block(&at_cap, Some(&b.head), &b.validators)
+        .validate_block(&at_cap, Some(&b.head), &ProposerCheck::round_robin_over(&b.validators))
         .expect("at the cap: valid");
     let over = b.signed_next(ops);
     let err = b
         .executor
-        .validate_block(&over, Some(&b.head), &b.validators)
+        .validate_block(&over, Some(&b.head), &ProposerCheck::round_robin_over(&b.validators))
         .unwrap_err()
         .to_string();
     assert_eq!(

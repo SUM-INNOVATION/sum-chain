@@ -291,7 +291,30 @@ pub fn validate_replacement(
         let _ = index;
         let resolved;
         let block_validators = match membership {
-            None => validators,
+            None => {
+                // Planned maintenance (#248): from its gate the proposer rule
+                // reads the parent state, which `validate_branch` could not;
+                // check it here, exactly, on this block's own parent, before
+                // the block is executed or anything is adopted. Below the gate
+                // `validate_branch` already applied the exact rule.
+                if sumchain_state::validator_maintenance::gate_open(
+                    executor.chain_params(),
+                    block.height(),
+                ) {
+                    let proposers =
+                        proposer_check_on_branch(db, executor, &layer, block, validators)?;
+                    executor
+                        .validate_block(block, Some(parent), &proposers)
+                        .map_err(|e| {
+                            SwitchError::Rejected(format!(
+                                "replacement block {} at height {}: {e}",
+                                block.hash(),
+                                block.height()
+                            ))
+                        })?;
+                }
+                validators
+            }
             Some(m) => {
                 resolved = branch_block_set(db, executor, &layer, m, plan, block, parent)?;
                 &resolved[..]
@@ -385,8 +408,9 @@ fn branch_block_set(
             _ => SwitchError::Local(why),
         }
     })?;
+    let proposers = proposer_check_on_branch(db, executor, layer, block, &set)?;
     executor
-        .validate_block(block, Some(parent), &set)
+        .validate_block(block, Some(parent), &proposers)
         .map_err(|e| {
             SwitchError::Rejected(format!(
                 "reorg refused before unwinding: block {} at height {}: {e}",
@@ -395,6 +419,33 @@ fn branch_block_set(
             ))
         })?;
     Ok(set)
+}
+
+/// The planned-maintenance proposer check (#248) for `block`, from its own
+/// reconstructed parent state: `layer` over `db` is exactly that state while
+/// the replacement branch is walked in order.
+fn proposer_check_on_branch(
+    db: &Database,
+    executor: &BlockExecutor,
+    layer: &BranchState,
+    block: &Block,
+    set: &[[u8; 32]],
+) -> Result<sumchain_state::validator_maintenance::ProposerCheck, SwitchError> {
+    let get =
+        |k: &[u8]| -> sumchain_state::Result<Option<Vec<u8>>> { Ok(layer.get(db, cf::STATE, k)?) };
+    sumchain_state::validator_maintenance::ProposerCheck::at_parent_state(
+        block.height(),
+        set,
+        executor.chain_params(),
+        &get,
+    )
+    .map_err(|e| {
+        SwitchError::Local(format!(
+            "replacement block {} at height {}: planned-maintenance state on its parent: {e}",
+            block.hash(),
+            block.height()
+        ))
+    })
 }
 
 /// Stage 4: the one batch that adopts a validated branch. Not committed.

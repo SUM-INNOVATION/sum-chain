@@ -970,11 +970,13 @@ impl BlockExecutor {
                         let result = StakingExecutor::execute(
                             view,
                             &self.params,
+                            v2_tx.chain_id,
                             &v2_tx.from,
                             &staking_data,
                             proposer,
                             v2_tx.fee,
                             block_height,
+                            active_validator_pubkeys,
                         )?;
 
                         if result.success {
@@ -2925,14 +2927,18 @@ impl BlockExecutor {
                 }
 
                 // Execute staking operation
+                // No validator set reaches this test-only arm, so a
+                // maintenance operation here fails closed (NotAValidator).
                 let result = StakingExecutor::execute(
                     view,
                     &self.params,
+                    tx.chain_id,
                     &tx.from,
                     staking_data,
                     proposer,
                     tx.fee,
                     block_height,
+                    &[],
                 )?;
 
                 if result.success {
@@ -5138,12 +5144,18 @@ impl BlockExecutor {
         Ok(())
     }
 
-    /// Validate a block header
+    /// Validate a block header.
+    ///
+    /// `proposers` is what the header's proposer is checked against. It can
+    /// only be built by [`crate::validator_maintenance::ProposerCheck`], so
+    /// every header check goes through the planned-maintenance rule (#248):
+    /// below its gate that is round robin over the governing set, exactly as
+    /// before.
     pub fn validate_header(
         &self,
         header: &BlockHeader,
         parent: Option<&Block>,
-        validators: &[[u8; 32]],
+        proposers: &crate::validator_maintenance::ProposerCheck,
     ) -> Result<()> {
         // Genesis block validation
         if header.height == 0 {
@@ -5183,19 +5195,12 @@ impl BlockExecutor {
             ));
         }
 
-        // The protocol v1 proposer: round robin over the canonical set, through
-        // the one function block production also uses. An empty or duplicated
-        // set is refused rather than dividing by zero or granting extra turns.
-        let expected_proposer =
-            sumchain_primitives::proposer::round_robin_proposer(header.height, validators)
-                .map_err(|e| StateError::BlockValidation(format!("no proposer: {e}")))?;
-
-        if header.proposer_pubkey != expected_proposer {
-            return Err(StateError::BlockValidation(format!(
-                "Invalid proposer for height {}: expected {:?}",
-                header.height, expected_proposer
-            )));
-        }
+        // The protocol v1 proposer: round robin over the proposer-eligible
+        // validators (the canonical set itself below the maintenance gate),
+        // through the one function block production also uses. An empty or
+        // duplicated set is refused rather than dividing by zero or granting
+        // extra turns.
+        proposers.check(header.height, &header.proposer_pubkey)?;
 
         // Verify proposer signature
         let signing_hash = header.signing_hash();
@@ -5214,10 +5219,10 @@ impl BlockExecutor {
         &self,
         block: &Block,
         parent: Option<&Block>,
-        validators: &[[u8; 32]],
+        proposers: &crate::validator_maintenance::ProposerCheck,
     ) -> Result<()> {
         // Validate header
-        self.validate_header(&block.header, parent, validators)?;
+        self.validate_header(&block.header, parent, proposers)?;
 
         // Verify tx_root
         if !block.verify_tx_root() {

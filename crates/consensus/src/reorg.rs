@@ -479,6 +479,9 @@ pub fn execute_reorg(
 /// a switch never commits the unwind on the strength of a block it has not
 /// just re-checked.
 ///
+/// From the planned-maintenance gate (#248) the proposer rule depends on each
+/// block's parent state, which does not exist here; see the loop below.
+///
 /// `validators` is one set for the whole branch. That is correct only because
 /// protocol v1 membership is the static genesis list; it is one reason dynamic
 /// epochs stay refused until #266. This does not execute anything and does not
@@ -501,8 +504,20 @@ pub fn validate_branch(
             ))
         })?;
     for block in &plan.new_branch {
+        // The branch's parent states do not exist yet (nothing is
+        // reconstructed here), so the planned-maintenance rule (#248) cannot
+        // be applied exactly: below its gate this IS the exact round-robin
+        // check over `validators`, as before; from the gate it requires
+        // membership only, and `branch_switch::validate_replacement` checks
+        // each block exactly on its own reconstructed parent before anything
+        // is adopted.
+        let proposers = sumchain_state::validator_maintenance::ProposerCheck::without_parent_state(
+            block.height(),
+            validators,
+            executor.chain_params(),
+        );
         executor
-            .validate_block(block, Some(&parent), validators)
+            .validate_block(block, Some(&parent), &proposers)
             .map_err(|e| {
                 ConsensusError::InvalidBlock(format!(
                     "reorg refused before unwinding: block {} at height {}: {e}",

@@ -66,6 +66,7 @@ pub mod token_executor;
 pub mod token_view;
 pub mod tx_signature;
 pub mod validator_quorum;
+pub mod validator_maintenance;
 
 /// The activation height for the executor-written block timestamp.
 ///
@@ -1388,6 +1389,21 @@ pub enum StateError {
     /// (no ComputePool-specific receipt code is frozen).
     #[error("ComputePool subprotocol not activated at this height")]
     ComputePoolNotActivated,
+
+    /// Planned validator maintenance (#248, dormant): staking operation 11 or
+    /// 12 below `validator_maintenance_enabled_from_height`. Refused at mempool
+    /// admission, and a block carrying one is invalid: a binary without the
+    /// operations cannot decode it, so before activation no block may carry
+    /// it. Distinct from a malformed payload, which is a decode error.
+    #[error("validator maintenance (staking operations 11 and 12) is not activated at this height")]
+    ValidatorMaintenanceNotActivated,
+
+    /// Planned validator maintenance (#248): a maintenance row failed its
+    /// exact decode, or a database holds maintenance rows the configuration
+    /// does not allow. Proposer selection and admission stop rather than read
+    /// the row as absent.
+    #[error("validator maintenance state is unusable: {0}")]
+    ValidatorMaintenanceStateCorrupt(String),
 
     /// This node's local policy refuses contract transactions at admission
     /// (`[mempool] refuse_contract_transactions`). Node-local, not a

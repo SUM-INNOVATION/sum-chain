@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use sumchain_state::validator_maintenance::ProposerCheck;
 
 use sumchain_consensus::{poa::check_protocol_v1, ConsensusEngine, ConsensusQuery, PoAEngine};
 use sumchain_crypto::{sign, KeyPair};
@@ -263,7 +264,8 @@ fn producer_and_validator_name_the_same_proposer_at_every_height() {
             // Validator side: exactly the expected signer passes the header check.
             for k in &keys {
                 let header = signed_header(&parent, k);
-                let verdict = executor.validate_header(&header, Some(&parent), &validators);
+                let check = ProposerCheck::round_robin_over(&validators);
+                let verdict = executor.validate_header(&header, Some(&parent), &check);
                 if pubkey(k) == expected {
                     verdict
                         .unwrap_or_else(|e| panic!("n={n} h={h}: rightful proposer refused: {e}"));

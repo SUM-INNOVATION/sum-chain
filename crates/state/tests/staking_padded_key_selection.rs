@@ -59,11 +59,13 @@ fn a_transaction_created_validator_is_selected_under_a_key_nobody_can_sign_with(
         let r = StakingExecutor::execute(
             &mut view,
             &params,
+            1,
             &addr,
             &StakingTxData::new(StakingOperation::CreateValidator, data),
             &proposer,
             0,
             1,
+            &[],
         )
         .unwrap();
         assert!(r.success, "CreateValidator for {addr}: {:?}", r.error);
