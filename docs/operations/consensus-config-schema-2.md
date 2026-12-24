@@ -16,11 +16,11 @@ before" when absent:
 | `0x1040` | `messaging_timestamp_units_enabled_from_height` | #278 |
 | `0x1042` | `contract_error_rollback_enabled_from_height` | #279 |
 | `0x0720` | `compute_pool_params` (the `CPPRMv1` encoding) | #215 |
-| `0x1041` | `contract_metering_enabled_from_height` (refused at every configuration build until the metering values are ratified) | #279 |
-| `0x0115` | `max_block_contract_gas`, only with `0x1041`, and at least `max_contract_gas` | #279 |
-| `0x2716` | `METERED_ENGINE_IDENTITY`, committed exactly when `0x1041` is set; never while the values are unratified | #279 |
-| `0x2717` | `METERED_COST_SCHEDULE`, committed exactly when `0x1041` is set; never while the values are unratified | #279 |
-| `0x0116` | `max_contract_deploy_gas`, only with `0x1041`, at least `max_contract_gas` and at most `0x0115` | #279 |
+| `0x1041` | `contract_metering_enabled_from_height` (values ratified 2026-12-20; a remediation gate) | #279 |
+| `0x0115` | `max_block_contract_gas`, only with `0x1041`, and at least `max_contract_gas` (ratified activation value 100,000,000) | #279 |
+| `0x2716` | `METERED_ENGINE_IDENTITY` = `wasmer-singlepass-5+sumc-cost-v1`, committed exactly when `0x1041` is set | #279 |
+| `0x2717` | `METERED_COST_SCHEDULE`: tag `sumc-cost-v1`, 24 × u64 then 12 × u32 big-endian (253 bytes), committed exactly when `0x1041` is set | #279 |
+| `0x0116` | `max_contract_deploy_gas`, only with `0x1041`, at least `max_contract_gas` and at most `0x0115` (ratified activation value 80,000,000) | #279 |
 | `0x252a` | `MESSAGING_TIMESTAMP_MS_PER_SECOND`, committed only while `0x1040` is set | #278 |
 
 The metering fields' value rules (types, presence and byte shapes) are in
@@ -82,8 +82,8 @@ is then its own coordinated decision:
   together.
 - **Declaring `compute_pool_params`:** a parameter change, acknowledged the same
   way. The compute-pool gate itself is still refused by genesis validation.
-- **`0x1041`:** refused until the metering values are ratified, by a later
-  reviewed change. A metering height also commits `0x2716` and `0x2717`, so it is
+- **`0x1041`:** its values were ratified on 2026-12-20 (#279), and it is a
+  remediation gate. A metering height also commits `0x2716` and `0x2717`, so it is
   acknowledged as a change, not recorded as a reschedule. `0x0115` and `0x0116`
   are only valid together with it.
 

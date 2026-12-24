@@ -1740,7 +1740,7 @@ It also turns on `max_contract_deploy_gas` (`0x0116`). Above the gate, a `Contra
 
 It also turns on a **loaded-code cap** (D8; `max_block_loaded_code_bytes` in the metered cost schedule, PROVISIONAL 256 KiB). A block may load, in total, the code it deploys plus the code of every distinct contract it calls (measured in its parent state) only up to that cap. An importer refuses an over-cap block before executing it (`check_block_loaded_code`, `crates/state/src/contract_metering.rs`), and a proposer leaves out what would not fit (`crates/consensus/src/poa.rs`). This bounds compilation on a metered-cache miss, which stays outside gas accounting, whatever a node's cache holds. **Proposed, not ratified:** the cap and its value.
 
-RPC views and estimates use the engine of the next block (`ContractExecutorState::local_execution_mode`, `crates/state/src/contract_executor.rs:657`). So from the block before the height, an estimate is the metered charge. **The engine identity and cost schedule are PROVISIONAL** (`sumc_runtime::metering::METERING_VALUES_RATIFIED` is false). While they are, a consensus configuration that sets this gate cannot be built, so node start and the acknowledgements refuse before anything is recorded. The schema-2 fields `0x2716` (`METERED_ENGINE_IDENTITY`) and `0x2717` (`METERED_COST_SCHEDULE`) are committed only once the gate is set and the values are ratified. They must be ratified and frozen under a non-provisional identity before this gate is ever set. A `max_block_contract_gas` without this gate is refused at genesis load.
+RPC views and estimates use the engine of the next block (`ContractExecutorState::local_execution_mode`, `crates/state/src/contract_executor.rs:657`). So from the block before the height, an estimate is the metered charge. **The engine identity and cost schedule are ratified** (#279, owner 2026-12-20): identity `wasmer-singlepass-5+sumc-cost-v1`, schedule tag `sumc-cost-v1` (`sumc_runtime::metering::METERING_VALUES_RATIFIED` is true). Setting this gate commits them as the schema-2 fields `0x2716` (`METERED_ENGINE_IDENTITY`) and `0x2717` (`METERED_COST_SCHEDULE`), which are not gates, so the start that first sees the gate asks for the stopped-node `acknowledge-consensus-config`. The ratified activation values of the two budgets are `max_block_contract_gas` = 100,000,000 and `max_contract_deploy_gas` = 80,000,000; the loaded-code cap is 256 KiB with a 512-byte floor per loaded contract. A `max_block_contract_gas` without this gate is refused at genesis load.
 
 **2. Dependency ordering.**
 - **At load:** `ChainParams::validate` refuses a budget below `max_contract_gas` when both are set (`GenesisError::BlockContractGasBelowTxCeiling`).
@@ -1748,7 +1748,7 @@ RPC views and estimates use the engine of the next block (`ContractExecutorState
 - **Start-up floor:** the gate is not predating, so §0.4's floor applies; on a first start it must sit strictly above the head.
 - **Relationship to `contract_error_rollback_enabled_from_height` (`0x1042`):** this gate implies its rollback at and above its height. No order between the two is required, and a rollback height above this one changes nothing. This is pinned by `the_metering_gate_implies_error_rollback_whatever_the_rollback_gate_says`.
 - **Contracts gate:** inert while `contracts_enabled_from_height` is closed. On mainnet that gate has passed.
-- **Peers:** a node without this rule executes the same block unmetered and diverges at the first block where metering changes an outcome. Every validator must run the metered binary before the height (§0.9). Enrolling it in `REMEDIATION_GATES` would tie N1's deadline to it, so that undeclared peers are refused from the height. That is an owner decision; the recommendation is to enrol.
+- **Peers:** a node without this rule executes the same block unmetered and diverges at the first block where metering changes an outcome. Every validator must run the metered binary before the height (§0.9). It is enrolled in `REMEDIATION_GATES` (D5, ratified 2026-12-20), which ties N1's deadline to it: a genesis that sets it without `peer_protocol_declaration_required_from_height` at or below it is refused at load.
 
 **3. Persistent data impact.** No row changes shape and no column family is added. What changes from the height is WHICH outcomes are committed: a contract execution that exceeds a metered bound fails, and its writes roll back. Unmetered nodes would have committed a success with those writes, so the state root differs from what an unmetered node computes for the same block. Metered modules are compiled and cached separately from unmetered ones, and nothing about a stored contract changes. Declaring the gate already moved every genesis's activation and protocol digests while unset.
 
@@ -1771,14 +1771,7 @@ RPC views and estimates use the engine of the next block (`ContractExecutorState
   - `crates/state/tests/contract_error_rollback.rs` (the two-gate rule);
   - `crates/consensus/tests/contract_block_gas_budget.rs` and `crates/genesis/tests/contract_block_gas_budget.rs`.
 
-**6. Recommended wave.** **Out of band; blocked on ratification.** It needs:
-- the schedule values and identity;
-- the block budget;
-- the deploy ceiling value (`max_contract_deploy_gas`);
-- reference types;
-- `REMEDIATION_GATES` enrolment;
-- the schema-2 release that writes it;
-- a coordinated validator upgrade.
+**6. Recommended wave.** **Out of band.** The values, identity, budgets, reference types and `REMEDIATION_GATES` enrolment are ratified (#279, 2026-12-20) and the schema that writes the fields is deployed. What remains is its own release and a coordinated, same-window activation.
 
 Not a member of any wave below. **Proposed height:** — owner decision —.
 
