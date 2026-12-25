@@ -28,30 +28,40 @@
 //!   and authenticated set for the height, the index below `n`, and the
 //!   signature under E1.
 //!
-//! # `UpgradeConflictEvidenceV1`: `573 + 66·(k_a + k_b)` bytes
+//! # `UpgradeConflictEvidenceV1`: `573 + Σ_A (2 + L) + Σ_B (2 + L)` bytes
 //!
 //! | Offset | Width | Field | Rule |
 //! |---|---|---|---|
 //! | 0 | 7 | [`UPGRADE_CONFLICT_MAGIC`] `UCEVv1\0` | exact |
 //! | 7 | 2 | `schema` u16 LE | 1 |
-//! | 9 | 4 | `len_a` u32 LE | `= 278 + 66·k_a` |
-//! | 13 | `len_a` | manifest A | complete A4 bytes, signatures included |
-//! | 13 + `len_a` | 4 | `len_b` u32 LE | `= 278 + 66·k_b` |
-//! | 17 + `len_a` | `len_b` | manifest B | complete A4 bytes |
+//! | 9 | 4 | `len_a` u32 LE | manifest A's framed length, `278 + Σ (2 + L)` over its entries |
+//! | 13 | `len_a` | manifest A | complete manifest bytes, signatures included |
+//! | 13 + `len_a` | 4 | `len_b` u32 LE | manifest B's framed length |
+//! | 17 + `len_a` | `len_b` | manifest B | complete manifest bytes |
 //!
-//! At `n = 2` with both signers (`k = 2` each) the record is 837 bytes.
+//! **Length rule (B3 item 3, amended 2026-12-19, decision ledger: signature
+//! lengths come from the authenticated configuration, entry by entry, so mixed
+//! and hybrid schemes frame exactly).** A manifest's length is
+//! `278 + Σ (2 + L)` over its signer entries, where each entry's `L` is the
+//! signature length the authenticated configuration of the manifests'
+//! authenticating set assigns to that entry's member ([`ManifestFraming`]).
+//! Every configuration in force assigns Ed25519 (`L = 64`) to every member
+//! ([`Ed25519Framing`]), so the record is `573 + 66·(k_a + k_b)` bytes, as
+//! adopted on 2026-11-09, and at `n = 2` with both signers it is 837 bytes.
+//! [`UpgradeConflictEvidenceV1::decode`] and
+//! [`UpgradeConflictEvidenceV1::from_manifests`] keep that framing; the
+//! `_with` forms take another.
 //!
-//! The manifest (A4: its layout, M1–M5 and its domains, owner item B4) is
-//! **not adopted**. This module reads one manifest field, the signer count
-//! `k` (u16 LE at offset [`MANIFEST_SIGNER_COUNT_OFFSET`]), because the
-//! record's adopted length rule names it, and treats every other manifest
-//! byte as opaque. Validity beyond that framing is decided through an
-//! injected [`ManifestVerifier`], which has no implementation here: both
-//! manifests fully verify, they name the same `sequence`, and
-//! `digest(A) < digest(B)`. Equal digests are refused, since two signer
-//! subsets of one body share a digest and are never a conflict. Only full
-//! manifest bytes make this record; a hint never does. The record's consumer,
-//! the G2-c conflict halt, lands with B4.
+//! The manifest format itself (A4) lives in [`crate::manifest`] (the
+//! specification frozen 2026-12-19; dormant). This module reads only the
+//! signer count `k` (u16 LE at offset [`MANIFEST_SIGNER_COUNT_OFFSET`]) and
+//! each entry's index, because the record's length rule names them, and treats
+//! every other manifest byte as opaque. Validity beyond that framing is
+//! decided through an injected [`ManifestVerifier`]: both manifests fully
+//! verify, they name the same `sequence`, and `digest(A) < digest(B)`. Equal
+//! digests are refused, since two signer subsets of one body share a digest
+//! and are never a conflict. Only full manifest bytes make this record; a hint
+//! never does. The record's consumer, the G2-c conflict halt, is not wired.
 //!
 //! # Storage (D5) and penalties
 //!
@@ -317,21 +327,67 @@ pub const UPGRADE_CONFLICT_FRAME_LEN: usize = UPGRADE_CONFLICT_MAGIC.len() + 2 +
 /// A manifest's length without its signer entries, as the record's length
 /// rule counts it: the 276-byte body and the signer count `k`.
 pub const MANIFEST_FIXED_LEN: usize = 278;
-/// One manifest signer entry: `validator_index u16 ‖ signature[64]`.
+/// One manifest signer entry under Ed25519 (`L = 64`), the framing of every
+/// configuration in force: `validator_index u16 ‖ signature[64]`.
 pub const MANIFEST_ENTRY_LEN: usize = 2 + SIGNATURE_LEN;
-/// Where a manifest carries its signer count `k` (u16 LE). The only manifest
-/// field this module reads.
+/// Where a manifest carries its signer count `k` (u16 LE). With each entry's
+/// leading index, the only manifest fields this module reads.
 pub const MANIFEST_SIGNER_COUNT_OFFSET: usize = MANIFEST_FIXED_LEN - 2;
 
-/// The length a manifest with `k` signers must have, `278 + 66·k`.
+/// The length a manifest with `k` signers has under Ed25519 framing
+/// ([`Ed25519Framing`]), `278 + 66·k`.
 pub const fn manifest_len(k: u16) -> usize {
     MANIFEST_FIXED_LEN + MANIFEST_ENTRY_LEN * k as usize
 }
 
 /// The exact length of an upgrade-conflict record whose manifests have `k_a`
-/// and `k_b` signers, `573 + 66·(k_a + k_b)`.
+/// and `k_b` signers under Ed25519 framing, `573 + 66·(k_a + k_b)`.
 pub const fn upgrade_conflict_len(k_a: u16, k_b: u16) -> usize {
     UPGRADE_CONFLICT_FRAME_LEN + manifest_len(k_a) + manifest_len(k_b)
+}
+
+/// How a manifest's signer entries are framed (B3 item 3 as amended
+/// 2026-12-19): the signature length of each member, from the
+/// authenticated configuration of the manifest's authenticating set. Never
+/// from the manifest's own bytes.
+pub trait ManifestFraming {
+    /// The signature length of member `index`, or `None` when `index` is not a
+    /// member or its scheme has no verifier in this binary. A `None` makes the
+    /// manifest's length unknowable, so the manifest is refused.
+    fn signature_len(&self, index: u16) -> Option<usize>;
+}
+
+/// The framing of every configuration in force: Ed25519 under E1 for every
+/// member (no ConsensusConfig schema names a signature scheme), so
+/// every entry is [`MANIFEST_ENTRY_LEN`] bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ed25519Framing;
+
+impl ManifestFraming for Ed25519Framing {
+    fn signature_len(&self, _index: u16) -> Option<usize> {
+        Some(SIGNATURE_LEN)
+    }
+}
+
+/// A manifest's framed length under `framing`, `278 + Σ (2 + L(index))` over
+/// its `k` entries read in order, or `None` if the bytes end before the fixed
+/// part or an entry, or an entry's member has no length. A length is never
+/// inferred from the total.
+pub fn framed_manifest_len(manifest: &[u8], framing: &dyn ManifestFraming) -> Option<usize> {
+    let k = manifest.get(MANIFEST_SIGNER_COUNT_OFFSET..MANIFEST_FIXED_LEN)?;
+    let k = u16::from_le_bytes([k[0], k[1]]);
+    let mut end = MANIFEST_FIXED_LEN;
+    for _ in 0..k {
+        let index = manifest.get(end..end.checked_add(2)?)?;
+        let index = u16::from_le_bytes([index[0], index[1]]);
+        end = end
+            .checked_add(2)?
+            .checked_add(framing.signature_len(index)?)?;
+        if end > manifest.len() {
+            return None;
+        }
+    }
+    Some(end)
 }
 
 const _: () = assert!(upgrade_conflict_len(0, 0) == 573 && upgrade_conflict_len(2, 2) == 837);
@@ -347,7 +403,7 @@ pub enum UpgradeConflictDecodeError {
     Magic,
     #[error("schema {0} is not 1")]
     Schema(u16),
-    #[error("manifest {member:?} is {actual} bytes, not 278 + 66 × its signer count")]
+    #[error("manifest {member:?} is {actual} bytes, not its framed length (278 + Σ (2 + L) over its signer entries)")]
     ManifestLength { member: Member, actual: usize },
 }
 
@@ -365,13 +421,14 @@ pub struct ManifestIdentity {
     pub digest: Digest,
 }
 
-/// Full A4 verification of one manifest's complete bytes against the node's
-/// own chain identity and the set that authenticates the manifest's sequence:
-/// strict decoding, quorum and every signature under E1.
+/// Full verification of one manifest's complete bytes against the node's own
+/// chain identity and the set that authenticates the manifest's sequence:
+/// strict decoding, quorum and every signature under its configured scheme.
 ///
-/// Injected, with no implementation in this crate: A4 (B4) is not adopted. An
-/// implementation refuses everything A4 refuses, so two manifests it accepts
-/// share the chain identity and the authenticating set the record requires.
+/// Injected. [`crate::manifest::ManifestVerifierV1`] implements it for
+/// sequence 1 (dormant). An implementation refuses everything the manifest
+/// specification refuses, so two manifests it accepts share the chain identity
+/// and the authenticating set the record requires.
 pub trait ManifestVerifier {
     fn verify(&self, manifest: &[u8]) -> Result<ManifestIdentity, ManifestRefusal>;
 }
@@ -410,11 +467,12 @@ pub struct UpgradeConflictEvidenceV1 {
     second: Vec<u8>,
 }
 
-fn check_manifest_frame(manifest: &[u8], member: Member) -> Result<(), UpgradeConflictDecodeError> {
-    let declared = manifest
-        .get(MANIFEST_SIGNER_COUNT_OFFSET..MANIFEST_FIXED_LEN)
-        .map(|k| manifest_len(u16::from_le_bytes([k[0], k[1]])));
-    if declared != Some(manifest.len()) {
+fn check_manifest_frame(
+    manifest: &[u8],
+    member: Member,
+    framing: &dyn ManifestFraming,
+) -> Result<(), UpgradeConflictDecodeError> {
+    if framed_manifest_len(manifest, framing) != Some(manifest.len()) {
         return Err(UpgradeConflictDecodeError::ManifestLength {
             member,
             actual: manifest.len(),
@@ -437,14 +495,27 @@ impl UpgradeConflictEvidenceV1 {
     /// The record for two conflicting manifests, in either order: both
     /// verify, they name one sequence and their digests differ. Ordered by
     /// digest. A framing or verification refusal names `x` as
-    /// [`Member::First`] and `y` as [`Member::Second`].
+    /// [`Member::First`] and `y` as [`Member::Second`]. Ed25519 framing
+    /// ([`Ed25519Framing`]), the framing of every configuration in force.
     pub fn from_manifests(
         x: &[u8],
         y: &[u8],
         verifier: &dyn ManifestVerifier,
     ) -> Result<VerifiedUpgradeConflict, UpgradeConflictError> {
-        check_manifest_frame(x, Member::First)?;
-        check_manifest_frame(y, Member::Second)?;
+        Self::from_manifests_with(x, y, verifier, &Ed25519Framing)
+    }
+
+    /// [`UpgradeConflictEvidenceV1::from_manifests`] under `framing`: each
+    /// manifest's length is `278 + Σ (2 + L)` over its entries, with `L` from
+    /// the authenticating configuration (B3 as amended 2026-12-19).
+    pub fn from_manifests_with(
+        x: &[u8],
+        y: &[u8],
+        verifier: &dyn ManifestVerifier,
+        framing: &dyn ManifestFraming,
+    ) -> Result<VerifiedUpgradeConflict, UpgradeConflictError> {
+        check_manifest_frame(x, Member::First, framing)?;
+        check_manifest_frame(y, Member::Second, framing)?;
         let ix = verify_manifest(verifier, x, Member::First)?;
         let iy = verify_manifest(verifier, y, Member::Second)?;
         let ((first, a), (second, b)) = if ix.digest <= iy.digest {
@@ -469,7 +540,8 @@ impl UpgradeConflictEvidenceV1 {
         &self.second
     }
 
-    /// The `573 + 66·(k_a + k_b)`-byte record.
+    /// The record: `573 + Σ_A (2 + L) + Σ_B (2 + L)` bytes, which is
+    /// `573 + 66·(k_a + k_b)` under Ed25519 framing.
     pub fn encode(&self) -> Vec<u8> {
         let len = |m: &[u8]| u32::try_from(m.len()).expect("a framed manifest is below 2^23 bytes");
         let mut w = LeWriter::new();
@@ -485,8 +557,22 @@ impl UpgradeConflictEvidenceV1 {
     /// Strict decode of the framing. In order: magic; schema; `len_a` and
     /// manifest A, which must be `278 + 66·k_a` bytes for its own signer
     /// count; `len_b` and manifest B, likewise; no trailing bytes. A length
-    /// that runs past the input is refused before anything is copied.
+    /// that runs past the input is refused before anything is copied. Ed25519
+    /// framing ([`Ed25519Framing`]), the framing of every configuration in
+    /// force.
     pub fn decode(bytes: &[u8]) -> Result<UpgradeConflictEvidenceV1, UpgradeConflictDecodeError> {
+        Self::decode_with(bytes, &Ed25519Framing)
+    }
+
+    /// [`UpgradeConflictEvidenceV1::decode`] under `framing`: each manifest
+    /// must be exactly its framed length, `278 + Σ (2 + L)` over its entries
+    /// read in order (B3 as amended 2026-12-19). The framing comes from the
+    /// node's configuration for the record's sequence; without it the record
+    /// is not decoded.
+    pub fn decode_with(
+        bytes: &[u8],
+        framing: &dyn ManifestFraming,
+    ) -> Result<UpgradeConflictEvidenceV1, UpgradeConflictDecodeError> {
         let mut r = LeReader::new(bytes);
         if r.array::<7>()? != UPGRADE_CONFLICT_MAGIC {
             return Err(UpgradeConflictDecodeError::Magic);
@@ -498,7 +584,7 @@ impl UpgradeConflictEvidenceV1 {
         let mut manifest = |member| {
             let len = usize::try_from(r.u32()?).expect("u32 fits usize on supported targets");
             let manifest = r.bytes(len)?;
-            check_manifest_frame(manifest, member)?;
+            check_manifest_frame(manifest, member, framing)?;
             Ok::<_, UpgradeConflictDecodeError>(manifest)
         };
         let first = manifest(Member::First)?.to_vec();
@@ -567,10 +653,20 @@ pub fn verify_upgrade_conflict(
 }
 
 /// Decode upgrade-conflict-record bytes, then [`verify_upgrade_conflict`].
+/// Ed25519 framing.
 pub fn decode_and_verify_upgrade_conflict(
     bytes: &[u8],
     verifier: &dyn ManifestVerifier,
 ) -> Result<VerifiedUpgradeConflict, UpgradeConflictError> {
-    let evidence = UpgradeConflictEvidenceV1::decode(bytes)?;
+    decode_and_verify_upgrade_conflict_with(bytes, verifier, &Ed25519Framing)
+}
+
+/// [`decode_and_verify_upgrade_conflict`] under `framing`.
+pub fn decode_and_verify_upgrade_conflict_with(
+    bytes: &[u8],
+    verifier: &dyn ManifestVerifier,
+    framing: &dyn ManifestFraming,
+) -> Result<VerifiedUpgradeConflict, UpgradeConflictError> {
+    let evidence = UpgradeConflictEvidenceV1::decode_with(bytes, framing)?;
     Ok(verify_upgrade_conflict(&evidence, verifier)?)
 }
