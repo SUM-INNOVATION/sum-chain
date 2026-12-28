@@ -16,6 +16,9 @@
 //! never edited once merged; a new vector is a new entry. The suite runs on
 //! x86_64 and aarch64 in CI.
 
+// These tests cover items that need the `std` feature.
+#![cfg(feature = "std")]
+
 use sumchain_wire::b0::codec::DecodeError;
 use sumchain_wire::staking::{StakingOperation, StakingTxData};
 use sumchain_wire::transaction::{TransactionV2, TxPayload, TxType};
