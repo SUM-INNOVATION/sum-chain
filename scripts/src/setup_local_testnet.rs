@@ -464,6 +464,7 @@ fn run_local(output_dir: Option<PathBuf>, opts: &DevnetOptions) -> Result<()> {
             beacon_schedule: None, // issue #127: beacon height->epoch schedule absent by default
             compute_pool_params: None, // issue #215: compute-pool parameter surface absent by default
             messaging_sponsored_registration_enabled_from_height: None, // issue #145: sponsored registration dormant (coordinated activation only)
+            membership: None, // issue #351: G5 membership surface dormant, refused at every genesis load
         },
     );
     // Issue #311: gates the caller opened, then the usual validation.

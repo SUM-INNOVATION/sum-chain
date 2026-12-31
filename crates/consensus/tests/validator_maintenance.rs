@@ -555,7 +555,7 @@ fn census_every_proposer_computation_goes_through_the_maintenance_rule() {
         ),
         (
             "consensus/src/membership.rs",
-            "dormant G5 arrival path; PoAEngine::new_with_dormant_membership refuses the gate",
+            "dormant G5 arrival path; the engine refuses it beside the maintenance gate",
         ),
     ]);
     let needle = ["round_robin", "_proposer("].concat();

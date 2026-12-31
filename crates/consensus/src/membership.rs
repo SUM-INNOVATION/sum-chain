@@ -1,9 +1,17 @@
-//! The engine's side of the dormant G5 validator-set wiring (#351).
+//! The engine's side of the G5 validator-set wiring (#351).
 //!
-//! [`crate::PoAEngine::new_with_dormant_membership`] is the only constructor
-//! that gives the engine a configuration, and no production path calls it
-//! (`crates/storage/tests/validator_set_g5.rs` fails if one does).
-//! [`crate::PoAEngine::new`] passes none, and then nothing in this module runs.
+//! The engine has a configuration iff its genesis carries the membership
+//! surface (`ChainParams::membership`). Every genesis document load
+//! refuses the surface (dormant, unallocated), so no production path has one,
+//! and then nothing in this module runs (`crates/storage/tests/validator_set_g5.rs`
+//! enforces both).
+//!
+//! **G2-d.** With a configuration, the G5 rules govern a height at or above
+//! the surface's activation height A only if certified finality is active at
+//! or below A. That is the state an applied sequence-1 manifest creates;
+//! this binary can apply none, so its engine halts before A.
+//! `PoAEngine::new_assuming_certified_finality_from` is the test stand-in for
+//! that manifest.
 //!
 //! The rules themselves, and why each step below is the one the ratified
 //! semantics require, are in `sumchain_storage::validator_set_g5`. With a
@@ -35,8 +43,9 @@ use std::sync::Arc;
 
 use sumchain_crypto::verify_bytes;
 use sumchain_genesis::pool_topology::PRODUCT_MINIMUM;
+use sumchain_genesis::MembershipParams;
 use sumchain_primitives::proposer::round_robin_proposer;
-use sumchain_primitives::{Balance, Block, BlockHeight};
+use sumchain_primitives::{Block, BlockHeight};
 use sumchain_storage::branch::BranchState;
 use sumchain_storage::certified_guard::{certified_block, CrossingRefusal};
 use sumchain_storage::validator_set_g5::{
@@ -48,25 +57,6 @@ pub use sumchain_storage::validator_set_g5::G5Membership;
 
 use crate::consensus_config::{read_record, Value};
 use crate::{ConsensusError, Result};
-
-/// The values a dormant configuration is built from.
-///
-/// None of them is chosen anywhere in production: an activation height, an
-/// epoch length, a stake minimum and `max_validators` all belong to #352. N_min
-/// is not a field: the engine passes the ratified value,
-/// `pool_topology::PRODUCT_MINIMUM` (5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DormantMembershipRules {
-    /// L > 0. Separate from `staking.epoch_length`, which protocol v1 still
-    /// requires to be 0.
-    pub epoch_length: u64,
-    /// A, the first height the rules govern (0 is "from genesis").
-    pub activation: BlockHeight,
-    /// Q4's `min_validator_stake`.
-    pub min_stake: Balance,
-    /// Q4's `max_validators`, at most 29,127.
-    pub max_validators: usize,
-}
 
 fn refused(e: G5Error) -> ConsensusError {
     ConsensusError::Membership(e.to_string())
@@ -155,24 +145,34 @@ pub fn authenticated_anchor(
     Ok(anchor)
 }
 
-/// The configuration the engine and its executor run under, built from
-/// `rules` and the [`authenticated_anchor`], after `check_stored_rows` has
-/// accepted the database.
+/// The configuration the engine and its executor run under, built from the
+/// genesis membership `surface` and the [`authenticated_anchor`], after
+/// `check_stored_rows` has accepted the database.
+///
+/// N_min is not a surface value: the ratified 5,
+/// `pool_topology::PRODUCT_MINIMUM`. `certified_finality_from` is the height
+/// from which certified finality is active, if any (G2-d); production passes
+/// `None`.
 pub(crate) fn build(
     db: &Database,
     genesis_validators: &[[u8; 32]],
-    rules: DormantMembershipRules,
+    surface: &MembershipParams,
+    certified_finality_from: Option<BlockHeight>,
 ) -> Result<Arc<G5Membership>> {
     let anchor = authenticated_anchor(db, genesis_validators)?;
-    let schedule = EpochSchedule::new(rules.epoch_length, rules.activation).map_err(refused)?;
-    let membership = G5Membership::new(
+    let schedule =
+        EpochSchedule::new(surface.epoch_length, surface.activation_height).map_err(refused)?;
+    let mut membership = G5Membership::new(
         schedule,
         PRODUCT_MINIMUM,
-        rules.max_validators,
-        rules.min_stake,
+        surface.max_validators as usize,
+        surface.min_validator_stake,
         anchor,
     )
     .map_err(refused)?;
+    if let Some(h_f) = certified_finality_from {
+        membership = membership.with_certified_finality_from(h_f);
+    }
     check_stored_rows(db, membership.schedule()).map_err(resynchronize)?;
     Ok(Arc::new(membership))
 }
@@ -310,11 +310,16 @@ fn authenticate_before_walk(db: &Database, membership: &G5Membership, block: &Bl
 
 /// A configuration for this crate's unit tests only: `anchor`, epoch length
 /// `epoch_length`, activation 0, N_min the ratified 5, `max_validators` 5,
-/// minimum stake 1. Every value is a test fixture.
+/// minimum stake 1, and certified finality taken to be active from height 0
+/// (the stand-in for an applied manifest). Every value is a test fixture.
 #[cfg(test)]
 pub(crate) fn test_configuration(anchor: Vec<[u8; 32]>, epoch_length: u64) -> Arc<G5Membership> {
     let schedule = EpochSchedule::new(epoch_length, 0).unwrap();
-    Arc::new(G5Membership::new(schedule, PRODUCT_MINIMUM, 5, 1, anchor).unwrap())
+    Arc::new(
+        G5Membership::new(schedule, PRODUCT_MINIMUM, 5, 1, anchor)
+            .unwrap()
+            .with_certified_finality_from(0),
+    )
 }
 
 /// The set for block `height` of a replacement branch that forks at

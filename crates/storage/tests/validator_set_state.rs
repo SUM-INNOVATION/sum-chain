@@ -57,7 +57,7 @@ fn member(b: u8) -> [u8; 32] {
 }
 
 fn set(key: u64, members: &[u8]) -> ValidatorSetRecord {
-    ValidatorSetRecord::new(key, members.iter().copied().map(member).collect()).unwrap()
+    ValidatorSetRecord::from_ed25519(key, members.iter().copied().map(member).collect()).unwrap()
 }
 
 /// A block with no transactions. `tag` reaches the timestamp and transaction

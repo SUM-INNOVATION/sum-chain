@@ -32,7 +32,9 @@
 //!   length.
 //!
 //! # What it shows, on real RocksDB databases and the engines' own propose and
-//! import paths (`PoAEngine::new_with_dormant_membership`)
+//! import paths (a genesis carrying the membership surface, built with
+//! `Genesis::new`, and `PoAEngine::new_assuming_certified_finality_from`, the
+//! test stand-in for an applied manifest; G2-d)
 //!
 //! Seven validators V0..V6. The anchor (genesis) set is S0 = V0..V4. Staking
 //! rows: V0..V3 and V5 at 1,000, V4 at 500, V6 at 100. G5: L = 20, A = 1,
@@ -71,10 +73,9 @@ use sumchain_beacon_crypto::{
 };
 use sumchain_beacon_runtime::wire::{beacon_output, genesis_seed, round_message, ChainInput};
 use sumchain_consensus::consensus_config::check_at_startup;
-use sumchain_consensus::membership::DormantMembershipRules;
 use sumchain_consensus::{ConsensusEngine, ConsensusQuery, PoAEngine};
 use sumchain_crypto::{sign, KeyPair};
-use sumchain_genesis::{BeaconParamsConfig, ChainParams, Genesis};
+use sumchain_genesis::{BeaconParamsConfig, ChainParams, Genesis, MembershipParams};
 use sumchain_primitives::beacon_schedule::BeaconSchedule;
 use sumchain_primitives::beacon_wire::{
     BeaconFinalizeV1, BeaconOperation, BeaconPartialV1, DkgComplaintV1, DkgDealV1,
@@ -151,11 +152,12 @@ fn params() -> ChainParams {
     }
 }
 
-fn rules() -> DormantMembershipRules {
-    DormantMembershipRules {
+/// The membership surface. Test fixtures.
+fn rules() -> MembershipParams {
+    MembershipParams {
+        activation_height: A,
         epoch_length: L,
-        activation: A,
-        min_stake: 1,
+        min_validator_stake: 1,
         max_validators: 5,
     }
 }
@@ -296,13 +298,15 @@ fn engine_on(
     g: &Genesis,
     key: &KeyPair,
 ) -> PoAEngine {
-    PoAEngine::new_with_dormant_membership(
+    let mut g = g.clone();
+    g.params.membership = Some(rules());
+    PoAEngine::new_assuming_certified_finality_from(
         db.clone(),
         state.clone(),
         Arc::new(Mempool::new(MempoolConfig::default())),
-        g,
+        &g,
         Some(copy(key)),
-        rules(),
+        0,
     )
     .unwrap()
 }
@@ -859,7 +863,9 @@ async fn two_rounds(
 async fn local_inprocess_seven_engines_two_dkgs_across_a_g5_set_change() {
     let g = genesis();
     let mut nodes: Vec<Node> = (0..7).map(|i| Node::new(&g, validator_key(i))).collect();
-    let config = G5Membership::new(EpochSchedule::new(L, A).unwrap(), 5, 5, 1, s0()).unwrap();
+    let config = G5Membership::new(EpochSchedule::new(L, A).unwrap(), 5, 5, 1, s0())
+        .unwrap()
+        .with_certified_finality_from(0);
     assert_ne!(s1(), s0());
     assert_ne!(s1_with_delegation(), s1());
 

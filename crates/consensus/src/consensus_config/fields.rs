@@ -1829,6 +1829,9 @@ pub(crate) fn compute(genesis: &Genesis, policy: &SchemaPolicy) -> Result<Vec<Fi
         // (profile constants, magics, schema version), allocated with #352.
         validator_maintenance_enabled_from_height: _,
         validator_maintenance_test_limits: _,
+        // #351 G5 membership surface (dormant): not projected; genesis
+        // refuses it if set. It joins the configuration at allocation.
+        membership: _,
     } = params;
 
     put(0x0100, Value::U64(*max_block_bytes));
