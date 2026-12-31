@@ -247,6 +247,12 @@ impl Builder {
         let dir = TempDir::new().unwrap();
         let db = Arc::new(Database::open_default(dir.path()).unwrap());
         seed(&db);
+        // A genesis that carries the membership surface configures the engine,
+        // which reads the anchor membership from the consensus-configuration
+        // record: record the baseline as node start does, before the engine.
+        if g.params.membership.is_some() {
+            check_at_startup(&db, g, 0).unwrap();
+        }
         let state = Arc::new(StateManager::new(db.clone(), CHAIN_ID));
         let engine = PoAEngine::new(
             db.clone(),
